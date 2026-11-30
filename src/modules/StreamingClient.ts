@@ -834,6 +834,7 @@ export class StreamingClient {
       this.connectionMilestones?.record('offer_creation_completed');
       this.connectionMilestones?.record('whip_offer_sent');
       const result = await this.engineApiRestClient.sendWhipOffer(
+        this.signallingClient.getSignallingHttpUrl(),
         offer,
         this.sessionDataChannelNegotiation?.offerId(),
       );

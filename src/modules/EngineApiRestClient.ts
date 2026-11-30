@@ -25,34 +25,32 @@ export class EngineApiRestClient {
   }
 
   /**
-   * Posts the first offer over HTTP (ENGINE-39) and returns the engine's
-   * answer. The body is the WebSocket offer payload, sent as text/plain so the
+   * Posts the first offer to signallingUrl (ENGINE-39), the URL the
+   * WebSocket upgrades on with an http(s) scheme, and returns the answer. The body is the WebSocket offer payload, sent as text/plain so the
    * cross-origin POST is a simple request with no CORS preflight. Any refusal
    * (feature flag off, older engine without the route, network error, timeout)
    * returns accepted: false and the caller offers over the WebSocket instead.
    */
   public async sendWhipOffer(
+    signallingUrl: string,
     offer: RTCSessionDescriptionInit,
     negotiatedSessionDataChannelId?: number,
   ): Promise<WhipOfferResult> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), WHIP_OFFER_TIMEOUT_MS);
     try {
-      const response = await fetch(
-        `${this.baseUrl}/whip?session_id=${encodeURIComponent(this.sessionId)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({
-            connectionDescription: offer,
-            userUid: this.sessionId,
-            ...(negotiatedSessionDataChannelId !== undefined && {
-              negotiatedSessionDataChannelId,
-            }),
+      const response = await fetch(signallingUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({
+          connectionDescription: offer,
+          userUid: this.sessionId,
+          ...(negotiatedSessionDataChannelId !== undefined && {
+            negotiatedSessionDataChannelId,
           }),
-          signal: controller.signal,
-        },
-      );
+        }),
+        signal: controller.signal,
+      });
       if (response.status !== 201) {
         let reason = 'http_status';
         try {

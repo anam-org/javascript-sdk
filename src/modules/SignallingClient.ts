@@ -147,6 +147,16 @@ export class SignallingClient {
     }
   }
 
+  /**
+   * The signalling URL with an http(s) scheme, for the WHIP-style offer POST
+   * (ENGINE-39). It names the same engine route and session as the WebSocket.
+   */
+  public getSignallingHttpUrl(): string {
+    const httpUrl = new URL(this.url.href);
+    httpUrl.protocol = httpUrl.protocol === 'ws:' ? 'http:' : 'https:';
+    return httpUrl.href;
+  }
+
   public stop() {
     this.stopSignal = true;
     // Nothing sends these after a stop.

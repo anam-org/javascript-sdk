@@ -152,7 +152,7 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
   assert.equal(requests.length, 1);
   assert.equal(
     requests[0].url,
-    'https://engine.test/whip?session_id=session-whip',
+    'https://engine.test/ws?session_id=session-whip',
   );
   assert.equal(requests[0].init.headers['Content-Type'], 'text/plain');
   assert.deepEqual(requests[0].body.connectionDescription, OFFER);
