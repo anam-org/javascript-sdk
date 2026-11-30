@@ -1,5 +1,14 @@
 import { ApiGatewayConfig } from '../types/ApiGatewayConfig';
 
+// How long the WHIP offer may take before the client falls back to the
+// WebSocket offer. The engine answers without waiting for the session to be
+// ready, so a healthy answer takes one round trip.
+const WHIP_OFFER_TIMEOUT_MS = 5000;
+
+export type WhipOfferResult =
+  | { accepted: true; answer: RTCSessionDescriptionInit }
+  | { accepted: false; status?: number; reason: string };
+
 export class EngineApiRestClient {
   private baseUrl: string;
   private sessionId: string;
@@ -13,6 +22,66 @@ export class EngineApiRestClient {
     this.baseUrl = baseUrl;
     this.sessionId = sessionId;
     this.apiGatewayConfig = apiGatewayConfig;
+  }
+
+  /**
+   * Posts the first offer over HTTP (ENGINE-39) and returns the engine's
+   * answer. The body is the WebSocket offer payload, sent as text/plain so the
+   * cross-origin POST is a simple request with no CORS preflight. Any refusal
+   * (feature flag off, older engine without the route, network error, timeout)
+   * returns accepted: false and the caller offers over the WebSocket instead.
+   */
+  public async sendWhipOffer(
+    offer: RTCSessionDescriptionInit,
+    negotiatedSessionDataChannelId?: number,
+  ): Promise<WhipOfferResult> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), WHIP_OFFER_TIMEOUT_MS);
+    try {
+      const response = await fetch(
+        `${this.baseUrl}/whip?session_id=${encodeURIComponent(this.sessionId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: JSON.stringify({
+            connectionDescription: offer,
+            userUid: this.sessionId,
+            ...(negotiatedSessionDataChannelId !== undefined && {
+              negotiatedSessionDataChannelId,
+            }),
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (response.status !== 201) {
+        let reason = 'http_status';
+        try {
+          const body = await response.json();
+          if (typeof body?.error === 'string') {
+            reason = body.error;
+          }
+        } catch {
+          // Older engines answer the unknown route with a plain-text 404.
+        }
+        return { accepted: false, status: response.status, reason };
+      }
+      const answer = (await response.json()) as RTCSessionDescriptionInit;
+      if (answer?.type !== 'answer' || typeof answer.sdp !== 'string') {
+        return {
+          accepted: false,
+          status: response.status,
+          reason: 'invalid_answer',
+        };
+      }
+      return { accepted: true, answer };
+    } catch (error) {
+      return {
+        accepted: false,
+        reason: controller.signal.aborted ? 'timeout' : 'network_error',
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   public async sendTalkCommand(content: string): Promise<void> {

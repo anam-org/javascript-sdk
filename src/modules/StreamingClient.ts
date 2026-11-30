@@ -53,6 +53,17 @@ const MAX_ICE_RESTART_ATTEMPTS = 3;
 const ICE_DISCONNECTED_GRACE_MS = 2000;
 const ICE_RESTART_WATCHDOG_MS = 3000;
 const ENSURE_WS_OPEN_TIMEOUT_MS = 5000;
+// After a WHIP answer, how long ICE may take to connect without TURN before the
+// client restarts ICE over the WebSocket with TURN relay candidates only.
+const WHIP_ICE_CONNECT_TIMEOUT_MS = 4000;
+
+// How the first offer reached the engine (ENGINE-39):
+// - 'ws': the WebSocket offer, the default and the fallback;
+// - 'whip_pending': the HTTP offer is in flight;
+// - 'whip': the engine answered the HTTP offer;
+// - 'whip_turn_fallback': the WHIP answer did not connect without TURN, so ICE
+//   restarted over the WebSocket with TURN relay candidates only.
+type SignallingPath = 'ws' | 'whip_pending' | 'whip' | 'whip_turn_fallback';
 const MEDIA_FAILURE_REASON_CODES = new Set([
   'user_never_established_webrtc_connection',
   'webrtc_dtls_failed',
@@ -123,6 +134,8 @@ export class StreamingClient {
   private firstRemoteIceCandidateReceived = false;
   private firstRemoteIceCandidateApplied = false;
   private connectionEstablishedMilestoneRecorded = false;
+  private signallingPath: SignallingPath = 'ws';
+  private whipIceConnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     sessionId: string,
@@ -517,6 +530,12 @@ export class StreamingClient {
       this.resetAttemptScopedMilestoneState();
       this.connectionClosedEmitted = false;
       this.connectionMilestones?.record('connection_start_requested');
+      if (this.shouldTryWhip()) {
+        // Starts the peer connection before the WebSocket opens; the socket
+        // carries no offer unless the engine refuses the HTTP one.
+        this.signallingPath = 'whip_pending';
+        void this.connectViaWhip();
+      }
       // start the connection
       this.signallingClient.connect();
     } catch (error) {
@@ -570,7 +589,9 @@ export class StreamingClient {
     return this.agentAudioInputStream;
   }
 
-  private async initPeerConnection() {
+  private async initPeerConnection(
+    iceServers: RTCIceServer[] = this.iceServers,
+  ) {
     this.connectionMilestones?.record('peer_connection_creating');
     this.peerConnection = new RTCPeerConnection({
       // SDK default first (caller's rtcConfiguration may override it)
@@ -582,11 +603,11 @@ export class StreamingClient {
         this.iceTransportPolicy ??
         undefined,
       // resolved iceServers always wins for its field (preserves backward compat)
-      iceServers: this.iceServers,
+      iceServers,
     });
     this.connectionMilestones?.record('peer_connection_created', {
       iceCandidatePoolSize: ICE_CANDIDATE_POOL_SIZE,
-      iceServerCount: this.iceServers.length,
+      iceServerCount: iceServers.length,
       iceTransportPolicy:
         this.rtcConfiguration?.iceTransportPolicy ??
         this.iceTransportPolicy ??
@@ -643,39 +664,7 @@ export class StreamingClient {
     switch (signalMessage.actionType) {
       case SignalMessageAction.ANSWER: {
         this.connectionMilestones?.record('answer_received');
-        const answer = signalMessage.payload as RTCSessionDescriptionInit;
-        if (this.peerConnection.signalingState !== 'have-local-offer') {
-          // Late answer to a superseded / rolled-back restart offer — ignore it so
-          // it cannot be applied in a stable state or against a different offer.
-          break;
-        }
-        // Before setRemoteDescription, so the channel has handlers before it can open.
-        this.resolveSessionDataChannel(signalMessage.payload);
-        try {
-          await this.peerConnection.setRemoteDescription(answer);
-        } catch (err) {
-          console.error(
-            'StreamingClient - setRemoteDescription(answer) failed',
-            err,
-          );
-          if (
-            !this.connectionEstablishedEmitted &&
-            !this.isAwaitingRestartAnswer()
-          ) {
-            // Initial-connection answer: no restart watchdog will retry, so
-            // surface the failure instead of hanging the connection. Once the
-            // session has been established, any answer is a restart answer
-            // (even if ICE recovered on its own and cleared the restart flags
-            // before it arrived) — ICE-failure handling owns recovery then.
-            this.handleWebrtcFailure(err);
-          }
-          break; // restart answers: let the ICE restart watchdog retry
-        }
-        this.connectionMilestones?.record('remote_description_set');
-        this.connectionReceivedAnswer = true;
-        this.onAnswerAccepted();
-        // flush the remote buffer
-        await this.flushRemoteIceCandidateBuffer();
+        await this.applyAnswer(signalMessage.payload);
         break;
       }
       case SignalMessageAction.ICE_CANDIDATE: {
@@ -762,7 +751,207 @@ export class StreamingClient {
     }
   }
 
+  /**
+   * Applies an answer from the WebSocket or from the WHIP response. Returns
+   * whether the remote description was set.
+   */
+  private async applyAnswer(payload: unknown): Promise<boolean> {
+    if (!this.peerConnection) {
+      return false;
+    }
+    const answer = payload as RTCSessionDescriptionInit;
+    if (this.peerConnection.signalingState !== 'have-local-offer') {
+      // Late answer to a superseded / rolled-back restart offer — ignore it so
+      // it cannot be applied in a stable state or against a different offer.
+      return false;
+    }
+    // Before setRemoteDescription, so the channel has handlers before it can open.
+    this.resolveSessionDataChannel(payload);
+    try {
+      await this.peerConnection.setRemoteDescription(answer);
+    } catch (err) {
+      console.error(
+        'StreamingClient - setRemoteDescription(answer) failed',
+        err,
+      );
+      if (
+        !this.connectionEstablishedEmitted &&
+        !this.isAwaitingRestartAnswer()
+      ) {
+        // Initial-connection answer: no restart watchdog will retry, so
+        // surface the failure instead of hanging the connection. Once the
+        // session has been established, any answer is a restart answer
+        // (even if ICE recovered on its own and cleared the restart flags
+        // before it arrived) — ICE-failure handling owns recovery then.
+        this.handleWebrtcFailure(err);
+      }
+      return false; // restart answers: let the ICE restart watchdog retry
+    }
+    this.connectionMilestones?.record('remote_description_set');
+    this.connectionReceivedAnswer = true;
+    this.onAnswerAccepted();
+    // flush the remote buffer
+    await this.flushRemoteIceCandidateBuffer();
+    return true;
+  }
+
+  /**
+   * WHIP-style signalling (ENGINE-39) needs a plain browser fetch to the engine
+   * and no forced relay: the first attempt runs without TURN, which a relay
+   * policy forbids, and an API gateway may not forward the extra route.
+   */
+  private shouldTryWhip(): boolean {
+    if (typeof fetch !== 'function') {
+      return false;
+    }
+    if (this.apiGatewayConfig?.enabled) {
+      return false;
+    }
+    return this.resolvedIceTransportPolicy() !== 'relay';
+  }
+
+  private resolvedIceTransportPolicy(): RTCIceTransportPolicy | undefined {
+    return this.rtcConfiguration?.iceTransportPolicy ?? this.iceTransportPolicy;
+  }
+
+  /**
+   * Offers over HTTP while the WebSocket opens in parallel. The peer connection
+   * starts without ICE servers: our ICE-lite server learns the client's address
+   * from its first connectivity check, so host candidates are enough and no
+   * TURN credentials are needed. setLocalDescription waits for the answer,
+   * because it starts gathering; a refused offer then gathers with the
+   * session's ICE servers and goes over the WebSocket unchanged.
+   */
+  private async connectViaWhip() {
+    try {
+      await this.initPeerConnection([]);
+      const pc = this.peerConnection;
+      if (!pc) {
+        return;
+      }
+      this.connectionMilestones?.record('offer_creation_started');
+      const offer = await pc.createOffer();
+      this.connectionMilestones?.record('offer_creation_completed');
+      this.connectionMilestones?.record('whip_offer_sent');
+      const result = await this.engineApiRestClient.sendWhipOffer(
+        offer,
+        this.sessionDataChannelNegotiation?.offerId(),
+      );
+      if (this.iceRestartStopped || pc !== this.peerConnection) {
+        return; // stopped while the offer was in flight
+      }
+      if (!result.accepted) {
+        this.connectionMilestones?.record('whip_offer_refused', {
+          reason: result.reason,
+          ...(result.status !== undefined && { status: result.status }),
+        });
+        await this.offerOverWebSocket(pc, offer);
+        return;
+      }
+      this.signallingPath = 'whip';
+      this.connectionMilestones?.record('whip_answer_received');
+      await pc.setLocalDescription(offer);
+      this.connectionMilestones?.record('local_description_set');
+      if (await this.applyAnswer(result.answer)) {
+        this.armWhipIceConnectTimer();
+      }
+    } catch (err) {
+      console.error('StreamingClient - connectViaWhip: error', err);
+      this.connectionMilestones?.record('offer_creation_failed', {
+        ...getErrorTags(err),
+      });
+      this.handleWebrtcFailure(err);
+    }
+  }
+
+  // The engine refused the WHIP offer: the session runs the WebSocket flow with
+  // its own ICE configuration, as if WHIP had never been tried.
+  private async offerOverWebSocket(
+    pc: RTCPeerConnection,
+    offer: RTCSessionDescriptionInit,
+  ) {
+    this.signallingPath = 'ws';
+    pc.setConfiguration({
+      ...pc.getConfiguration(),
+      iceServers: this.iceServers,
+      iceTransportPolicy: this.resolvedIceTransportPolicy() ?? 'all',
+    });
+    await pc.setLocalDescription(offer);
+    this.connectionMilestones?.record('local_description_set');
+    if (!pc.localDescription) {
+      throw new Error(
+        'StreamingClient - offerOverWebSocket: local description is null',
+      );
+    }
+    // Buffered by the signalling client until the socket opens.
+    await this.signallingClient.sendOffer(
+      pc.localDescription,
+      this.sessionDataChannelNegotiation?.offerId(),
+    );
+    this.connectionMilestones?.record('offer_sent');
+  }
+
+  private armWhipIceConnectTimer() {
+    this.clearWhipIceConnectTimer();
+    this.whipIceConnectTimer = setTimeout(() => {
+      this.whipIceConnectTimer = null;
+      const state = this.peerConnection?.iceConnectionState;
+      if (
+        this.iceRestartStopped ||
+        this.signallingPath !== 'whip' ||
+        state === 'connected' ||
+        state === 'completed'
+      ) {
+        return;
+      }
+      this.fallBackToTurn();
+    }, WHIP_ICE_CONNECT_TIMEOUT_MS);
+  }
+
+  private clearWhipIceConnectTimer() {
+    if (this.whipIceConnectTimer) {
+      clearTimeout(this.whipIceConnectTimer);
+      this.whipIceConnectTimer = null;
+    }
+  }
+
+  /**
+   * The WHIP answer did not connect without TURN (for example UDP to the
+   * engine is blocked). Restart ICE over the WebSocket with relay candidates
+   * only: the direct paths already failed, so gathering them again only delays
+   * the relay. Without TURN servers the policy stays, so a restart can still
+   * gather something.
+   */
+  private fallBackToTurn() {
+    const pc = this.peerConnection;
+    if (!pc) {
+      return;
+    }
+    this.signallingPath = 'whip_turn_fallback';
+    const hasTurn = this.iceServers.some((server) =>
+      (Array.isArray(server.urls) ? server.urls : [server.urls]).some((url) =>
+        /^turns?:/i.test(url),
+      ),
+    );
+    this.connectionMilestones?.record('whip_turn_fallback', {
+      iceConnectionState: pc.iceConnectionState,
+      hasTurn,
+    });
+    pc.setConfiguration({
+      ...pc.getConfiguration(),
+      iceServers: this.iceServers,
+      iceTransportPolicy: hasTurn
+        ? 'relay'
+        : this.resolvedIceTransportPolicy() ?? 'all',
+    });
+    void this.restartIce('whip_turn_fallback');
+  }
+
   private async onSignallingClientConnected() {
+    if (this.signallingPath !== 'ws') {
+      // WHIP owns the first offer; the socket is the control channel.
+      return;
+    }
     if (!this.peerConnection) {
       try {
         await this.initPeerConnectionAndSendOffer();
@@ -859,10 +1048,12 @@ export class StreamingClient {
         this.sendIceRestartMetric('recovered'); // before the attempts reset below
         this.iceRestartAttempts = 0;
         this.signallingClient.endIceRestartReconnect();
+        this.clearWhipIceConnectTimer();
         if (!this.connectionEstablishedMilestoneRecorded) {
           this.connectionEstablishedMilestoneRecorded = true;
           this.connectionMilestones?.record('client_connection_established', {
             iceConnectionState: state,
+            signallingPath: this.signallingPath,
           });
         }
         if (!this.connectionEstablishedEmitted) {
@@ -1045,7 +1236,7 @@ export class StreamingClient {
    * sends it over the existing channel. Bounded retries via a watchdog; on
    * exhaustion or terminal signalling, falls back to the WebRTC-failure path.
    */
-  private async restartIce(): Promise<void> {
+  private async restartIce(trigger?: 'whip_turn_fallback'): Promise<void> {
     if (
       !this.peerConnection ||
       this.iceRestartInProgress ||
@@ -1075,7 +1266,8 @@ export class StreamingClient {
 
     if (this.iceRestartAttempts === 0) {
       this.iceRestartEpisodeStartMs = performance.now();
-      this.iceRestartEpisodeTrigger = this.peerConnection.iceConnectionState;
+      this.iceRestartEpisodeTrigger =
+        trigger ?? this.peerConnection.iceConnectionState;
     }
     // Set the in-progress gate BEFORE any await so a concurrent trigger
     // (watchdog retry + ICE 'failed' event) cannot start a second restart.
@@ -1091,7 +1283,9 @@ export class StreamingClient {
       // still OPEN, no close event), so the offer would be sent into a dead
       // socket and never reach the server. Retries (attempt > 1) reuse the
       // now-live socket so an in-flight answer isn't dropped.
-      if (this.iceRestartAttempts === 1) {
+      // A WHIP TURN fallback runs seconds after the socket opened, with no
+      // network switch behind it, so it keeps the socket.
+      if (this.iceRestartAttempts === 1 && trigger !== 'whip_turn_fallback') {
         this.signallingClient.reconnectForIceRestart();
       }
       await this.ensureSignallingConnected();
@@ -1621,6 +1815,7 @@ export class StreamingClient {
   private async shutdown() {
     this.iceRestartStopped = true;
     this.cancelIceRestart();
+    this.clearWhipIceConnectTimer();
     // stop the signalling client
     try {
       this.signallingClient.stop();
