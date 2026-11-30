@@ -148,7 +148,7 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
 
   const pc = FakePeerConnection.instances[0];
   assert.equal(FakePeerConnection.instances.length, 1);
-  assert.equal(pc.config.iceServers.length, 0, 'WHIP starts without TURN');
+  assert.equal(pc.config.iceServers.length, 1, 'WHIP keeps the session TURN');
   assert.equal(requests.length, 1);
   assert.equal(
     requests[0].url,
@@ -160,9 +160,14 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
   assert.deepEqual(
     pc.calls.filter(([name]) => name.startsWith('set')),
     [
-      ['setLocalDescription', 'offer', 0, undefined],
+      ['setLocalDescription', 'offer', 1, undefined],
       ['setRemoteDescription', 'answer'],
     ],
+  );
+  // Gathering starts before the POST, so a TURN allocation overlaps it.
+  assert.ok(
+    milestones.findIndex(([name]) => name === 'local_description_set') <
+      milestones.findIndex(([name]) => name === 'whip_offer_sent'),
   );
   assert.equal(sentOffers.length, 0, 'no WebSocket offer once WHIP answered');
   assert.equal(client.signallingPath, 'whip');
@@ -175,7 +180,7 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
   await client.stopConnection();
 }
 
-async function testRefusedOfferFallsBackToTheWebSocketWithTurn() {
+async function testRefusedOfferGoesOverTheWebSocketUnchanged() {
   installFetch(() => jsonResponse(409, { error: 'whip_signalling_disabled' }));
   const { client, milestones, sentOffers } = createClient();
   client.startConnection();
@@ -184,11 +189,8 @@ async function testRefusedOfferFallsBackToTheWebSocketWithTurn() {
   const pc = FakePeerConnection.instances[0];
   assert.deepEqual(
     pc.calls.filter(([name]) => name.startsWith('set')),
-    [
-      ['setConfiguration', 1, 'all'],
-      ['setLocalDescription', 'offer', 1, 'all'],
-    ],
-    'the refused offer gathers with the session ICE servers',
+    [['setLocalDescription', 'offer', 1, undefined]],
+    'the refused offer is not re-created or re-applied',
   );
   assert.equal(sentOffers.length, 1);
   assert.deepEqual(sentOffers[0].description, OFFER);
@@ -224,50 +226,34 @@ async function testNetworkErrorFallsBackToTheWebSocket() {
   await client.stopConnection();
 }
 
-async function testRelayPolicyAndGatewaySkipWhip() {
-  for (const options of [
-    { iceTransportPolicy: 'relay' },
-    { apiGateway: { enabled: true, baseUrl: 'https://gateway.test' } },
-  ]) {
-    const requests = installFetch(() => jsonResponse(201, ANSWER));
-    const { client } = createClient(options);
-    client.startConnection();
-    await flushPromises();
-    assert.equal(requests.length, 0, JSON.stringify(options));
-    assert.equal(FakePeerConnection.instances.length, 0);
-    assert.equal(client.signallingPath, 'ws');
-    await client.stopConnection();
-  }
-}
-
-async function testUnconnectedWhipAnswerRestartsIceWithTurnOnly() {
-  installFetch(() => jsonResponse(201, ANSWER));
-  const { client, milestones } = createClient();
+async function testRelayPolicyUsesWhip() {
+  const requests = installFetch(() => jsonResponse(201, ANSWER));
+  const { client } = createClient({ iceTransportPolicy: 'relay' });
   client.startConnection();
   await flushPromises();
-  const pc = FakePeerConnection.instances[0];
-  pc.iceConnectionState = 'checking';
-
-  const restarts = [];
-  client.restartIce = async (trigger) => {
-    restarts.push(trigger);
-  };
-  assert.ok(client.whipIceConnectTimer, 'the WHIP answer arms the timer');
-  clearTimeout(client.whipIceConnectTimer);
-  client.whipIceConnectTimer = null;
-  client.fallBackToTurn();
-
-  assert.deepEqual(pc.calls.at(-1), ['setConfiguration', 1, 'relay']);
-  assert.deepEqual(restarts, ['whip_turn_fallback']);
-  assert.equal(client.signallingPath, 'whip_turn_fallback');
-  assert.deepEqual(
-    milestones.find(([name]) => name === 'whip_turn_fallback'),
-    ['whip_turn_fallback', { iceConnectionState: 'checking', hasTurn: true }],
+  assert.equal(requests.length, 1);
+  assert.equal(
+    FakePeerConnection.instances[0].config.iceTransportPolicy,
+    'relay',
   );
+  assert.equal(client.signallingPath, 'whip');
   await client.stopConnection();
 }
 
-async function testConnectedWhipAnswerKeepsItsPath() {
+async function testApiGatewaySkipsWhip() {
+  const requests = installFetch(() => jsonResponse(201, ANSWER));
+  const { client } = createClient({
+    apiGateway: { enabled: true, baseUrl: 'https://gateway.test' },
+  });
+  client.startConnection();
+  await flushPromises();
+  assert.equal(requests.length, 0);
+  assert.equal(FakePeerConnection.instances.length, 0);
+  assert.equal(client.signallingPath, 'ws');
+  await client.stopConnection();
+}
+
+async function testConnectedWhipAnswerRecordsItsPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
   client.startConnection();
@@ -275,7 +261,6 @@ async function testConnectedWhipAnswerKeepsItsPath() {
   const pc = FakePeerConnection.instances[0];
   pc.iceConnectionState = 'connected';
   client.onIceConnectionStateChange();
-  assert.equal(client.whipIceConnectTimer, null, 'connecting clears the timer');
   assert.deepEqual(
     milestones.find(([name]) => name === 'client_connection_established'),
     [
@@ -289,11 +274,11 @@ async function testConnectedWhipAnswerKeepsItsPath() {
 async function main() {
   setClientMetricsDisabled(true);
   await testAcceptedOfferSkipsTheWebSocketOffer();
-  await testRefusedOfferFallsBackToTheWebSocketWithTurn();
+  await testRefusedOfferGoesOverTheWebSocketUnchanged();
   await testNetworkErrorFallsBackToTheWebSocket();
-  await testRelayPolicyAndGatewaySkipWhip();
-  await testUnconnectedWhipAnswerRestartsIceWithTurnOnly();
-  await testConnectedWhipAnswerKeepsItsPath();
+  await testRelayPolicyUsesWhip();
+  await testApiGatewaySkipsWhip();
+  await testConnectedWhipAnswerRecordsItsPath();
   console.log('whip signalling harness passed');
 }
 
