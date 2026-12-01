@@ -446,7 +446,7 @@ async function testPendingOfferTricklesOnlyRelayCandidates() {
         respond = resolve;
       }),
   );
-  const { client } = createClient();
+  const { client, milestones } = createClient();
   const trickled = [];
   client.signallingClient.sendIceCandidate = (c) => trickled.push(c.type);
   client.startConnection();
@@ -454,6 +454,12 @@ async function testPendingOfferTricklesOnlyRelayCandidates() {
   client.onIceCandidate({ candidate: host });
   client.onIceCandidate({ candidate: relay });
   assert.deepEqual(trickled, ['relay'], 'only relay while the POST is pending');
+  assert.equal(
+    milestones.find(([name]) => name === 'first_local_ice_candidate_sent')?.[1]
+      ?.candidateType,
+    'relay',
+    'the first-sent milestone marks the relay candidate, not the skipped host',
+  );
   respond(jsonResponse(409, { error: 'sdp_over_http_disabled' }));
   await flushPromises();
   await flushPromises();

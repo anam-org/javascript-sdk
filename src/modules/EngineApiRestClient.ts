@@ -1,9 +1,5 @@
 import { ApiGatewayConfig } from '../types/ApiGatewayConfig';
 
-// How long the HTTP offer may take before the client falls back to the
-// WebSocket offer. The engine answers without waiting for the session to be
-// ready, so a healthy answer takes one round trip.
-
 export type HttpOfferResult =
   | { accepted: true; answer: RTCSessionDescriptionInit }
   | { accepted: false; status?: number; reason: string };
@@ -23,17 +19,20 @@ export class EngineApiRestClient {
     this.apiGatewayConfig = apiGatewayConfig;
   }
 
-  /**
-   * Posts the first offer to signallingUrl (ENGINE-39), the URL the
-   * WebSocket upgrades on with an http(s) scheme, and returns the answer. The body is the WebSocket offer payload, sent as text/plain so the
-   * cross-origin POST is a simple request with no CORS preflight. Any refusal
-   * (feature flag off, older engine without the route, network error, timeout)
-   * returns accepted: false and the caller offers over the WebSocket instead.
-   */
   // How long the HTTP offer may take before the client offers over the
-  // WebSocket instead (ENGINE-39). Static so tests can shorten it.
+  // WebSocket instead (ENGINE-39). The engine answers without waiting for the
+  // session to be ready, so a healthy answer takes one round trip. Static so
+  // tests can shorten it.
   static httpOfferTimeoutMs = 5000;
 
+  /**
+   * Posts the first offer to signallingUrl (ENGINE-39), the URL the WebSocket
+   * upgrades on with an http(s) scheme, and returns the answer. The body is
+   * the WebSocket offer payload, sent as text/plain so the cross-origin POST
+   * is a simple request with no CORS preflight. Any refusal (feature flag off,
+   * older engine without the route, network error, timeout) returns
+   * accepted: false and the caller offers over the WebSocket instead.
+   */
   public async sendHttpOffer(
     signallingUrl: string,
     offer: RTCSessionDescriptionInit,
@@ -76,7 +75,8 @@ export class EngineApiRestClient {
       try {
         answer = (await response.json()) as RTCSessionDescriptionInit;
       } catch {
-        // A 201 whose body is not JSON is a broken answer, not a network failure.
+        // A 201 whose body is not JSON is a broken answer, not a network
+        // failure.
       }
       if (answer?.type !== 'answer' || typeof answer.sdp !== 'string') {
         return {

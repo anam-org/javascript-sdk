@@ -976,6 +976,16 @@ export class StreamingClient {
    */
   private onIceCandidate(event: RTCPeerConnectionIceEvent) {
     if (event.candidate) {
+      if (this.trickleRelayCandidatesOnly && event.candidate.type !== 'relay') {
+        // The HTTP offer is pending or answered. The engine is ICE-lite and
+        // learns this client's address from its connectivity checks, so only
+        // relay candidates matter: the engine matches them to label TURN
+        // sessions. The signalling client buffers them until the socket opens.
+        // A fallback offer carries the candidates gathered so far in its SDP.
+        // Checked first, so first_local_ice_candidate_sent marks a candidate
+        // that is really sent.
+        return;
+      }
       if (!this.firstLocalIceCandidateSent) {
         this.firstLocalIceCandidateSent = true;
         this.connectionMilestones?.record(
@@ -986,14 +996,6 @@ export class StreamingClient {
       if (this.iceRestartCandidateBuffer) {
         // Hold until the re-offer is sent (see restartIce).
         this.iceRestartCandidateBuffer.push(event.candidate);
-        return;
-      }
-      if (this.trickleRelayCandidatesOnly && event.candidate.type !== 'relay') {
-        // The HTTP offer is pending or answered. The engine is ICE-lite and
-        // learns this client's address from its connectivity checks, so only
-        // relay candidates matter: the engine matches them to label TURN
-        // sessions. The signalling client buffers them until the socket opens.
-        // A fallback offer carries the candidates gathered so far in its SDP.
         return;
       }
       this.signallingClient.sendIceCandidate(event.candidate);
