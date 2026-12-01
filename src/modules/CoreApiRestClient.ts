@@ -1,6 +1,7 @@
 import { ClientError, ErrorCode } from '../lib/ClientError';
 import {
   CLIENT_METADATA,
+  WHIP_SIGNALLING_CAPABILITY,
   DEFAULT_API_BASE_URL,
   DEFAULT_API_VERSION,
   DEFAULT_START_SESSION_INITIAL_BACKOFF_MS,
@@ -115,6 +116,15 @@ export class CoreApiRestClient {
     throw lastError;
   }
 
+  // An API gateway may not forward the WHIP offer POST, so a client behind one
+  // does not declare the capability and stays out of the WHIP A/B.
+  private clientMetadata() {
+    if (this.apiGatewayConfig?.enabled) {
+      return CLIENT_METADATA;
+    }
+    return { ...CLIENT_METADATA, capabilities: [WHIP_SIGNALLING_CAPABILITY] };
+  }
+
   private async attemptStartSession(
     personaConfig?: PersonaConfig,
     sessionOptions?: StartSessionOptions,
@@ -138,7 +148,7 @@ export class CoreApiRestClient {
         body: JSON.stringify({
           personaConfig,
           sessionOptions,
-          clientMetadata: CLIENT_METADATA,
+          clientMetadata: this.clientMetadata(),
         }),
         signal: controller?.signal,
       });

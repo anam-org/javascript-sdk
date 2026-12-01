@@ -63,7 +63,12 @@ export class EngineApiRestClient {
         }
         return { accepted: false, status: response.status, reason };
       }
-      const answer = (await response.json()) as RTCSessionDescriptionInit;
+      let answer: RTCSessionDescriptionInit | undefined;
+      try {
+        answer = (await response.json()) as RTCSessionDescriptionInit;
+      } catch {
+        // A 201 whose body is not JSON is a broken answer, not a network failure.
+      }
       if (answer?.type !== 'answer' || typeof answer.sdp !== 'string') {
         return {
           accepted: false,

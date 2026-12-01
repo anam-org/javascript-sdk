@@ -526,11 +526,16 @@ export class StreamingClient {
       this.resetAttemptScopedMilestoneState();
       this.connectionClosedEmitted = false;
       this.connectionMilestones?.record('connection_start_requested');
-      if (this.shouldTryWhip()) {
+      const whipSkipReason = this.whipSkipReason();
+      if (this.whipSignalling && whipSkipReason === undefined) {
         // Starts the peer connection before the WebSocket opens; the socket
         // carries no offer unless the engine refuses the HTTP one.
         this.signallingPath = 'whip_pending';
         void this.connectViaWhip();
+      } else if (this.whipSignalling) {
+        this.connectionMilestones?.record('whip_offer_skipped', {
+          reason: whipSkipReason,
+        });
       }
       // start the connection
       this.signallingClient.connect();
@@ -657,7 +662,9 @@ export class StreamingClient {
     }
     switch (signalMessage.actionType) {
       case SignalMessageAction.ANSWER: {
-        this.connectionMilestones?.record('answer_received');
+        this.connectionMilestones?.record('answer_received', {
+          signallingPath: 'ws',
+        });
         await this.applyAnswer(signalMessage.payload);
         break;
       }
@@ -794,11 +801,14 @@ export class StreamingClient {
    * says so, so every other session starts exactly as before. It needs a plain
    * browser fetch to the engine; an API gateway may not forward the offer POST.
    */
-  private shouldTryWhip(): boolean {
-    if (!this.whipSignalling || typeof fetch !== 'function') {
-      return false;
+  private whipSkipReason(): string | undefined {
+    if (this.apiGatewayConfig?.enabled) {
+      return 'api_gateway';
     }
-    return !this.apiGatewayConfig?.enabled;
+    if (typeof fetch !== 'function') {
+      return 'no_fetch';
+    }
+    return undefined;
   }
 
   /**
@@ -811,6 +821,12 @@ export class StreamingClient {
    * the gathered candidates trickle there.
    */
   private async connectViaWhip() {
+    // The step that failed, so a failure after the offer exists is not reported as offer creation.
+    let stage:
+      | 'create_offer'
+      | 'post_offer'
+      | 'fallback_offer'
+      | 'apply_answer' = 'create_offer';
     try {
       await this.initPeerConnection();
       const pc = this.peerConnection;
@@ -822,7 +838,11 @@ export class StreamingClient {
       this.connectionMilestones?.record('offer_creation_completed');
       await pc.setLocalDescription(offer);
       this.connectionMilestones?.record('local_description_set');
+      stage = 'post_offer';
       this.connectionMilestones?.record('whip_offer_sent');
+      this.connectionMilestones?.record('offer_sent', {
+        signallingPath: 'whip',
+      });
       const result = await this.engineApiRestClient.sendWhipOffer(
         this.signallingClient.getSignallingHttpUrl(),
         offer,
@@ -836,17 +856,25 @@ export class StreamingClient {
           reason: result.reason,
           ...(result.status !== undefined && { status: result.status }),
         });
+        stage = 'fallback_offer';
         await this.offerOverWebSocket(pc);
         return;
       }
       this.signallingPath = 'whip';
       this.connectionMilestones?.record('whip_answer_received');
+      this.connectionMilestones?.record('answer_received', {
+        signallingPath: 'whip',
+      });
+      stage = 'apply_answer';
       await this.applyAnswer(result.answer);
     } catch (err) {
-      console.error('StreamingClient - connectViaWhip: error', err);
-      this.connectionMilestones?.record('offer_creation_failed', {
-        ...getErrorTags(err),
-      });
+      console.error(`StreamingClient - connectViaWhip: error (${stage})`, err);
+      this.connectionMilestones?.record(
+        stage === 'create_offer'
+          ? 'offer_creation_failed'
+          : 'whip_signalling_failed',
+        { stage, ...getErrorTags(err) },
+      );
       this.handleWebrtcFailure(err);
     }
   }
@@ -865,7 +893,7 @@ export class StreamingClient {
       pc.localDescription,
       this.sessionDataChannelNegotiation?.offerId(),
     );
-    this.connectionMilestones?.record('offer_sent');
+    this.connectionMilestones?.record('offer_sent', { signallingPath: 'ws' });
   }
 
   private async onSignallingClientConnected() {
@@ -1726,7 +1754,7 @@ export class StreamingClient {
       this.peerConnection.localDescription,
       this.sessionDataChannelNegotiation?.offerId(),
     );
-    this.connectionMilestones?.record('offer_sent');
+    this.connectionMilestones?.record('offer_sent', { signallingPath: 'ws' });
   }
 
   private async shutdown() {

@@ -244,7 +244,7 @@ async function testRelayPolicyUsesWhip() {
 
 async function testApiGatewaySkipsWhip() {
   const requests = installFetch(() => jsonResponse(201, ANSWER));
-  const { client } = createClient({
+  const { client, milestones } = createClient({
     apiGateway: { enabled: true, baseUrl: 'https://gateway.test' },
   });
   client.startConnection();
@@ -252,6 +252,58 @@ async function testApiGatewaySkipsWhip() {
   assert.equal(requests.length, 0);
   assert.equal(FakePeerConnection.instances.length, 0);
   assert.equal(client.signallingPath, 'ws');
+  assert.deepEqual(
+    milestones.find(([name]) => name === 'whip_offer_skipped'),
+    ['whip_offer_skipped', { reason: 'api_gateway' }],
+  );
+  await client.stopConnection();
+}
+
+async function testGenericMilestonesCarryTheSignallingPath() {
+  installFetch(() => jsonResponse(201, ANSWER));
+  const { client, milestones } = createClient();
+  client.startConnection();
+  await flushPromises();
+  assert.deepEqual(
+    milestones.find(([name]) => name === 'offer_sent'),
+    ['offer_sent', { signallingPath: 'whip' }],
+  );
+  assert.deepEqual(
+    milestones.find(([name]) => name === 'answer_received'),
+    ['answer_received', { signallingPath: 'whip' }],
+  );
+  await client.stopConnection();
+}
+
+async function testMalformedCreatedAnswerIsAnInvalidAnswer() {
+  installFetch(() => ({
+    status: 201,
+    json: async () => {
+      throw new SyntaxError('Unexpected token');
+    },
+  }));
+  const { client, milestones, sentOffers } = createClient();
+  client.startConnection();
+  await flushPromises();
+  assert.deepEqual(
+    milestones.find(([name]) => name === 'whip_offer_refused'),
+    ['whip_offer_refused', { reason: 'invalid_answer', status: 201 }],
+  );
+  assert.equal(sentOffers.length, 1, 'falls back to the WebSocket offer');
+  await client.stopConnection();
+}
+
+async function testFailureAfterTheOfferIsNotReportedAsOfferCreation() {
+  installFetch(() => jsonResponse(409, { error: 'whip_signalling_disabled' }));
+  const { client, milestones } = createClient();
+  client.signallingClient.sendOffer = async () => {
+    throw new Error('socket gone');
+  };
+  client.startConnection();
+  await flushPromises();
+  assert.ok(!milestones.some(([name]) => name === 'offer_creation_failed'));
+  const failed = milestones.find(([name]) => name === 'whip_signalling_failed');
+  assert.equal(failed?.[1].stage, 'fallback_offer');
   await client.stopConnection();
 }
 
@@ -296,6 +348,9 @@ async function main() {
   await testNetworkErrorFallsBackToTheWebSocket();
   await testRelayPolicyUsesWhip();
   await testApiGatewaySkipsWhip();
+  await testGenericMilestonesCarryTheSignallingPath();
+  await testMalformedCreatedAnswerIsAnInvalidAnswer();
+  await testFailureAfterTheOfferIsNotReportedAsOfferCreation();
   await testSessionWithoutWhipSignallingNeverPosts();
   await testConnectedWhipAnswerRecordsItsPath();
   console.log('whip signalling harness passed');

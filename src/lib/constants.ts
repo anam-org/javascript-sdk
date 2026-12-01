@@ -14,6 +14,11 @@ export const CLIENT_METADATA = {
   version: '0.0.0-automated',
 };
 
+// Listed in clientMetadata.capabilities when this client can POST its first
+// offer to the signalling URL (ENGINE-39). The engine offers WHIP signalling
+// only to clients that declare it.
+export const WHIP_SIGNALLING_CAPABILITY = 'whip_signalling';
+
 // Retry policy for startSession. Applied to transient failures only
 // (network errors and 5xx responses); 4xx responses are never retried.
 export const DEFAULT_START_SESSION_MAX_ATTEMPTS = 3;
