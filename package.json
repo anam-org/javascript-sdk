@@ -57,7 +57,7 @@
     "test:harness:heartbeat-stats": "node test/heartbeatStatsHarness.js",
     "test:harness:utterance-id": "node test/utteranceIdHarness.js",
     "test:harness:tool-call-handlers": "node test/toolCallHandlersHarness.js",
-    "test:harness:whip-signalling": "node test/whipSignallingHarness.js",
+    "test:harness:sdp-over-http": "node test/sdpOverHttpHarness.js",
     "watch": "nodemon -e ts --watch src --exec \"npm run build\"",
     "prepare": "npm run build"
   },

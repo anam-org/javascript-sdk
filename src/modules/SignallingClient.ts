@@ -148,7 +148,7 @@ export class SignallingClient {
   }
 
   /**
-   * The signalling URL with an http(s) scheme, for the WHIP-style offer POST
+   * The signalling URL with an http(s) scheme, for the SDP over HTTP offer POST
    * (ENGINE-39). It names the same engine route and session as the WebSocket.
    */
   public getSignallingHttpUrl(): string {

@@ -16,5 +16,5 @@ export interface ClientConfigResponse {
    * Experimental and internal (ENGINE-39): present and true only when the
    * engine accepts the first offer as an HTTP POST. Absent means the WebSocket.
    */
-  whipSignalling?: boolean;
+  sdpOverHttp?: boolean;
 }

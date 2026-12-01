@@ -12,7 +12,7 @@ export interface StreamingClientOptions {
   inputAudio: InputAudioOptions;
   apiGateway?: ApiGatewayConfig;
   /** From the session's clientConfig; offer over HTTP only when true (ENGINE-39). */
-  whipSignalling?: boolean;
+  sdpOverHttp?: boolean;
   metrics?: {
     showPeerConnectionStatsReport?: boolean;
     peerConnectionStatsReportOutputFormat?: 'console' | 'json';

@@ -56,9 +56,9 @@ const ENSURE_WS_OPEN_TIMEOUT_MS = 5000;
 
 // How the first offer reached the engine (ENGINE-39):
 // - 'ws': the WebSocket offer, the default and the fallback;
-// - 'whip_pending': the HTTP offer is in flight;
-// - 'whip': the engine answered the HTTP offer.
-type SignallingPath = 'ws' | 'whip_pending' | 'whip';
+// - 'http_pending': the HTTP offer is in flight;
+// - 'http': the engine answered the HTTP offer.
+type SignallingPath = 'ws' | 'http_pending' | 'http';
 const MEDIA_FAILURE_REASON_CODES = new Set([
   'user_never_established_webrtc_connection',
   'webrtc_dtls_failed',
@@ -75,7 +75,7 @@ export class StreamingClient {
   private iceTransportPolicy: RTCIceTransportPolicy | undefined;
   private rtcConfiguration: RTCConfiguration | undefined;
   private apiGatewayConfig: ApiGatewayConfig | undefined;
-  private whipSignalling: boolean;
+  private sdpOverHttp: boolean;
   private peerConnection: RTCPeerConnection | null = null;
   private connectionEstablishedEmitted = false;
   private connectionClosedEmitted = false;
@@ -146,7 +146,7 @@ export class StreamingClient {
     this.toolCallManager = toolCallManager;
     this.connectionMilestones = connectionMilestones;
     this.apiGatewayConfig = options.apiGateway;
-    this.whipSignalling = options.whipSignalling === true;
+    this.sdpOverHttp = options.sdpOverHttp === true;
     // initialize input audio state
     const { inputAudio } = options;
     this.inputAudioState = inputAudio.inputAudioState;
@@ -526,15 +526,15 @@ export class StreamingClient {
       this.resetAttemptScopedMilestoneState();
       this.connectionClosedEmitted = false;
       this.connectionMilestones?.record('connection_start_requested');
-      const whipSkipReason = this.whipSkipReason();
-      if (this.whipSignalling && whipSkipReason === undefined) {
+      const sdpOverHttpSkipReason = this.sdpOverHttpSkipReason();
+      if (this.sdpOverHttp && sdpOverHttpSkipReason === undefined) {
         // Starts the peer connection before the WebSocket opens; the socket
         // carries no offer unless the engine refuses the HTTP one.
-        this.signallingPath = 'whip_pending';
-        void this.connectViaWhip();
-      } else if (this.whipSignalling) {
-        this.connectionMilestones?.record('whip_offer_skipped', {
-          reason: whipSkipReason,
+        this.signallingPath = 'http_pending';
+        void this.connectViaHttpOffer();
+      } else if (this.sdpOverHttp) {
+        this.connectionMilestones?.record('http_offer_skipped', {
+          reason: sdpOverHttpSkipReason,
         });
       }
       // start the connection
@@ -753,7 +753,7 @@ export class StreamingClient {
   }
 
   /**
-   * Applies an answer from the WebSocket or from the WHIP response. Returns
+   * Applies an answer from the WebSocket or from the SDP over HTTP response. Returns
    * whether the remote description was set.
    */
   private async applyAnswer(payload: unknown): Promise<boolean> {
@@ -797,11 +797,11 @@ export class StreamingClient {
   }
 
   /**
-   * WHIP-style signalling (ENGINE-39) runs only for sessions whose clientConfig
+   * SDP over HTTP (ENGINE-39) runs only for sessions whose clientConfig
    * says so, so every other session starts exactly as before. It needs a plain
    * browser fetch to the engine; an API gateway may not forward the offer POST.
    */
-  private whipSkipReason(): string | undefined {
+  private sdpOverHttpSkipReason(): string | undefined {
     if (this.apiGatewayConfig?.enabled) {
       return 'api_gateway';
     }
@@ -820,7 +820,7 @@ export class StreamingClient {
    * connectivity check. A refused offer goes over the WebSocket unchanged and
    * the gathered candidates trickle there.
    */
-  private async connectViaWhip() {
+  private async connectViaHttpOffer() {
     // The step that failed, so a failure after the offer exists is not reported as offer creation.
     let stage:
       | 'create_offer'
@@ -839,11 +839,11 @@ export class StreamingClient {
       await pc.setLocalDescription(offer);
       this.connectionMilestones?.record('local_description_set');
       stage = 'post_offer';
-      this.connectionMilestones?.record('whip_offer_sent');
+      this.connectionMilestones?.record('http_offer_sent');
       this.connectionMilestones?.record('offer_sent', {
-        signallingPath: 'whip',
+        signallingPath: 'http',
       });
-      const result = await this.engineApiRestClient.sendWhipOffer(
+      const result = await this.engineApiRestClient.sendHttpOffer(
         this.signallingClient.getSignallingHttpUrl(),
         offer,
         this.sessionDataChannelNegotiation?.offerId(),
@@ -852,7 +852,7 @@ export class StreamingClient {
         return; // stopped while the offer was in flight
       }
       if (!result.accepted) {
-        this.connectionMilestones?.record('whip_offer_refused', {
+        this.connectionMilestones?.record('http_offer_refused', {
           reason: result.reason,
           ...(result.status !== undefined && { status: result.status }),
         });
@@ -860,27 +860,30 @@ export class StreamingClient {
         await this.offerOverWebSocket(pc);
         return;
       }
-      this.signallingPath = 'whip';
-      this.connectionMilestones?.record('whip_answer_received');
+      this.signallingPath = 'http';
+      this.connectionMilestones?.record('http_answer_received');
       this.connectionMilestones?.record('answer_received', {
-        signallingPath: 'whip',
+        signallingPath: 'http',
       });
       stage = 'apply_answer';
       await this.applyAnswer(result.answer);
     } catch (err) {
-      console.error(`StreamingClient - connectViaWhip: error (${stage})`, err);
+      console.error(
+        `StreamingClient - connectViaHttpOffer: error (${stage})`,
+        err,
+      );
       this.connectionMilestones?.record(
         stage === 'create_offer'
           ? 'offer_creation_failed'
-          : 'whip_signalling_failed',
+          : 'sdp_over_http_failed',
         { stage, ...getErrorTags(err) },
       );
       this.handleWebrtcFailure(err);
     }
   }
 
-  // The engine refused the WHIP offer: the same offer goes over the WebSocket,
-  // as if WHIP had never been tried.
+  // The engine refused the HTTP offer: the same offer goes over the WebSocket,
+  // as if SDP over HTTP had never been tried.
   private async offerOverWebSocket(pc: RTCPeerConnection) {
     this.signallingPath = 'ws';
     if (!pc.localDescription) {
@@ -898,7 +901,7 @@ export class StreamingClient {
 
   private async onSignallingClientConnected() {
     if (this.signallingPath !== 'ws') {
-      // WHIP owns the first offer; the socket is the control channel.
+      // SDP over HTTP owns the first offer; the socket is the control channel.
       return;
     }
     if (!this.peerConnection) {

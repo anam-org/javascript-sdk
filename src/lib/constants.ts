@@ -15,9 +15,9 @@ export const CLIENT_METADATA = {
 };
 
 // Listed in clientMetadata.capabilities when this client can POST its first
-// offer to the signalling URL (ENGINE-39). The engine offers WHIP signalling
+// offer to the signalling URL (ENGINE-39). The engine offers SDP over HTTP
 // only to clients that declare it.
-export const WHIP_SIGNALLING_CAPABILITY = 'whip_signalling';
+export const SDP_OVER_HTTP_CAPABILITY = 'sdp_over_http';
 
 // Retry policy for startSession. Applied to transient failures only
 // (network errors and 5xx responses); 4xx responses are never retried.

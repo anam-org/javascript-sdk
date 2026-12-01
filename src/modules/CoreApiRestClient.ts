@@ -1,7 +1,7 @@
 import { ClientError, ErrorCode } from '../lib/ClientError';
 import {
   CLIENT_METADATA,
-  WHIP_SIGNALLING_CAPABILITY,
+  SDP_OVER_HTTP_CAPABILITY,
   DEFAULT_API_BASE_URL,
   DEFAULT_API_VERSION,
   DEFAULT_START_SESSION_INITIAL_BACKOFF_MS,
@@ -116,13 +116,13 @@ export class CoreApiRestClient {
     throw lastError;
   }
 
-  // An API gateway may not forward the WHIP offer POST, so a client behind one
-  // does not declare the capability and stays out of the WHIP A/B.
+  // An API gateway may not forward the HTTP offer POST, so a client behind one
+  // does not declare the capability and stays out of the SDP over HTTP A/B.
   private clientMetadata() {
     if (this.apiGatewayConfig?.enabled) {
       return CLIENT_METADATA;
     }
-    return { ...CLIENT_METADATA, capabilities: [WHIP_SIGNALLING_CAPABILITY] };
+    return { ...CLIENT_METADATA, capabilities: [SDP_OVER_HTTP_CAPABILITY] };
   }
 
   private async attemptStartSession(

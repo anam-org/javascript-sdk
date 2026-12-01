@@ -1,11 +1,11 @@
 import { ApiGatewayConfig } from '../types/ApiGatewayConfig';
 
-// How long the WHIP offer may take before the client falls back to the
+// How long the HTTP offer may take before the client falls back to the
 // WebSocket offer. The engine answers without waiting for the session to be
 // ready, so a healthy answer takes one round trip.
-const WHIP_OFFER_TIMEOUT_MS = 5000;
+const HTTP_OFFER_TIMEOUT_MS = 5000;
 
-export type WhipOfferResult =
+export type HttpOfferResult =
   | { accepted: true; answer: RTCSessionDescriptionInit }
   | { accepted: false; status?: number; reason: string };
 
@@ -31,13 +31,13 @@ export class EngineApiRestClient {
    * (feature flag off, older engine without the route, network error, timeout)
    * returns accepted: false and the caller offers over the WebSocket instead.
    */
-  public async sendWhipOffer(
+  public async sendHttpOffer(
     signallingUrl: string,
     offer: RTCSessionDescriptionInit,
     negotiatedSessionDataChannelId?: number,
-  ): Promise<WhipOfferResult> {
+  ): Promise<HttpOfferResult> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), WHIP_OFFER_TIMEOUT_MS);
+    const timeout = setTimeout(() => controller.abort(), HTTP_OFFER_TIMEOUT_MS);
     try {
       const response = await fetch(signallingUrl, {
         method: 'POST',
