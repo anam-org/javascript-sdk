@@ -132,7 +132,7 @@ export class StreamingClient {
   private connectionEstablishedMilestoneRecorded = false;
   private signallingPath: SignallingPath = 'ws';
   // Set once the engine answers the HTTP offer, until an ICE restart.
-  private skipCandidateTrickle = false;
+  private trickleRelayCandidatesOnly = false;
 
   constructor(
     sessionId: string,
@@ -863,7 +863,7 @@ export class StreamingClient {
         return;
       }
       this.signallingPath = 'http';
-      this.skipCandidateTrickle = true;
+      this.trickleRelayCandidatesOnly = true;
       this.connectionMilestones?.record('http_answer_received');
       this.connectionMilestones?.record('answer_received', {
         signallingPath: 'http',
@@ -981,11 +981,11 @@ export class StreamingClient {
         this.iceRestartCandidateBuffer.push(event.candidate);
         return;
       }
-      if (this.skipCandidateTrickle) {
+      if (this.trickleRelayCandidatesOnly && event.candidate.type !== 'relay') {
         // The engine answered the HTTP offer. It is ICE-lite and learns this
-        // client's address from its connectivity checks, so trickling over the
-        // WebSocket would only fill the engine's buffer for a socket that may
-        // not be open yet.
+        // client's address from its connectivity checks, so only relay
+        // candidates still matter: the engine matches them to label TURN
+        // sessions. The signalling client buffers them until the socket opens.
         return;
       }
       this.signallingClient.sendIceCandidate(event.candidate);
@@ -1199,7 +1199,7 @@ export class StreamingClient {
    */
   private async restartIce(): Promise<void> {
     // A restart offer goes over the WebSocket: its candidates trickle as usual.
-    this.skipCandidateTrickle = false;
+    this.trickleRelayCandidatesOnly = false;
     if (
       !this.peerConnection ||
       this.iceRestartInProgress ||

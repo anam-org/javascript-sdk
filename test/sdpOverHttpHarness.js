@@ -263,24 +263,32 @@ async function testApiGatewaySkipsSdpOverHttp() {
   await client.stopConnection();
 }
 
-async function testAcceptedAnswerStopsCandidateTrickle() {
-  const candidate = {
-    candidate: 'candidate:1 1 udp 1 192.0.2.9 50000 typ host',
+async function testAcceptedAnswerTricklesOnlyRelayCandidates() {
+  const host = {
+    candidate: 'candidate:1 1 udp 2122260223 192.0.2.9 50000 typ host',
+    type: 'host',
     sdpMid: '0',
     sdpMLineIndex: 0,
   };
-  for (const [status, body, wantSent] of [
-    [201, ANSWER, 0],
-    [409, { error: 'sdp_over_http_disabled' }, 1],
+  const relay = {
+    candidate: 'candidate:2 1 udp 41885439 198.51.100.7 60000 typ relay',
+    type: 'relay',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  };
+  for (const [status, body, want] of [
+    [201, ANSWER, ['relay']],
+    [409, { error: 'sdp_over_http_disabled' }, ['host', 'relay']],
   ]) {
     installFetch(() => jsonResponse(status, body));
     const { client } = createClient();
     const trickled = [];
-    client.signallingClient.sendIceCandidate = (c) => trickled.push(c);
+    client.signallingClient.sendIceCandidate = (c) => trickled.push(c.type);
     client.startConnection();
     await flushPromises();
-    client.onIceCandidate({ candidate });
-    assert.equal(trickled.length, wantSent, `trickled after a ${status}`);
+    client.onIceCandidate({ candidate: host });
+    client.onIceCandidate({ candidate: relay });
+    assert.deepEqual(trickled, want, `trickled after a ${status}`);
     await client.stopConnection();
   }
 }
@@ -375,7 +383,7 @@ async function main() {
   await testRelayPolicyUsesSdpOverHttp();
   await testApiGatewaySkipsSdpOverHttp();
   await testGenericMilestonesCarryTheSignallingPath();
-  await testAcceptedAnswerStopsCandidateTrickle();
+  await testAcceptedAnswerTricklesOnlyRelayCandidates();
   await testMalformedCreatedAnswerIsAnInvalidAnswer();
   await testFailureAfterTheOfferIsNotReportedAsOfferCreation();
   await testSessionWithoutSdpOverHttpNeverPosts();
