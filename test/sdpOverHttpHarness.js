@@ -293,6 +293,76 @@ async function testAcceptedAnswerTricklesOnlyRelayCandidates() {
   }
 }
 
+// The WebSocket can open while the POST is still in flight: it must not carry an
+// offer then, nor after an accepted answer; after a refusal it carries exactly one.
+async function testSocketOpeningDuringThePostSendsNoExtraOffer() {
+  for (const [status, body, wantOffers] of [
+    [201, ANSWER, 0],
+    [409, { error: 'sdp_over_http_disabled' }, 1],
+  ]) {
+    let respond;
+    const response = new Promise((resolve) => {
+      respond = resolve;
+    });
+    installFetch(() => response);
+    const { client, sentOffers } = createClient();
+    client.startConnection();
+    await flushPromises();
+    await client.onSignallingClientConnected();
+    assert.equal(
+      sentOffers.length,
+      0,
+      'no WebSocket offer while the POST is pending',
+    );
+    respond(jsonResponse(status, body));
+    await flushPromises();
+    await flushPromises();
+    assert.equal(
+      sentOffers.length,
+      wantOffers,
+      `WebSocket offers after a ${status}`,
+    );
+    await client.stopConnection();
+  }
+}
+
+// Session start declares the capability for direct calls, not behind an API gateway.
+async function testStartSessionDeclaresTheCapability() {
+  const {
+    CoreApiRestClient,
+  } = require('../dist/main/modules/CoreApiRestClient');
+  for (const [apiGateway, want] of [
+    [undefined, true],
+    [{ enabled: true, baseUrl: 'https://gateway.test' }, false],
+  ]) {
+    const bodies = [];
+    global.fetch = async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sessionId: 's',
+          engineHost: 'engine.test',
+          engineProtocol: 'https',
+          signallingEndpoint: '/ws',
+          clientConfig: { iceServers: [] },
+        }),
+      };
+    };
+    const api = new CoreApiRestClient('session-token', undefined, {
+      apiGateway,
+    });
+    await api.startSession();
+    const capabilities = bodies[0].clientMetadata.capabilities ?? [];
+    assert.equal(
+      capabilities.includes('sdp_over_http'),
+      want,
+      `gateway=${Boolean(apiGateway)}`,
+    );
+  }
+}
+
 async function testGenericMilestonesCarryTheSignallingPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
@@ -383,6 +453,8 @@ async function main() {
   await testRelayPolicyUsesSdpOverHttp();
   await testApiGatewaySkipsSdpOverHttp();
   await testGenericMilestonesCarryTheSignallingPath();
+  await testSocketOpeningDuringThePostSendsNoExtraOffer();
+  await testStartSessionDeclaresTheCapability();
   await testAcceptedAnswerTricklesOnlyRelayCandidates();
   await testMalformedCreatedAnswerIsAnInvalidAnswer();
   await testFailureAfterTheOfferIsNotReportedAsOfferCreation();
