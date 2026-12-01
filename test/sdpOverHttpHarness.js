@@ -93,7 +93,7 @@ function createClient({
   iceTransportPolicy,
   apiGateway,
   iceServers = TURN_SERVERS,
-  whipSignalling = true,
+  sdpOverHttp = true,
 } = {}) {
   FakePeerConnection.instances = [];
   global.RTCPeerConnection = FakePeerConnection;
@@ -108,7 +108,7 @@ function createClient({
   };
   const milestones = [];
   const client = new StreamingClient(
-    'session-whip',
+    'session-sdp-over-http',
     {
       inputAudio: {
         inputAudioState: { isMuted: false, permissionState: 'not_requested' },
@@ -119,7 +119,7 @@ function createClient({
       iceServers,
       iceTransportPolicy,
       apiGateway,
-      whipSignalling,
+      sdpOverHttp,
     },
     new PublicEventEmitter(),
     new InternalEventEmitter(),
@@ -150,11 +150,15 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
 
   const pc = FakePeerConnection.instances[0];
   assert.equal(FakePeerConnection.instances.length, 1);
-  assert.equal(pc.config.iceServers.length, 1, 'WHIP keeps the session TURN');
+  assert.equal(
+    pc.config.iceServers.length,
+    1,
+    'SDP over HTTP keeps the session TURN',
+  );
   assert.equal(requests.length, 1);
   assert.equal(
     requests[0].url,
-    'https://engine.test/ws?session_id=session-whip',
+    'https://engine.test/ws?session_id=session-sdp-over-http',
   );
   assert.equal(requests[0].init.headers['Content-Type'], 'text/plain');
   assert.deepEqual(requests[0].body.connectionDescription, OFFER);
@@ -169,11 +173,11 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
   // Gathering starts before the POST, so a TURN allocation overlaps it.
   assert.ok(
     milestones.findIndex(([name]) => name === 'local_description_set') <
-      milestones.findIndex(([name]) => name === 'whip_offer_sent'),
+      milestones.findIndex(([name]) => name === 'http_offer_sent'),
   );
-  assert.equal(sentOffers.length, 0, 'no WebSocket offer once WHIP answered');
-  assert.equal(client.signallingPath, 'whip');
-  assert.ok(milestones.some(([name]) => name === 'whip_answer_received'));
+  assert.equal(sentOffers.length, 0, 'no WebSocket offer once HTTP answered');
+  assert.equal(client.signallingPath, 'http');
+  assert.ok(milestones.some(([name]) => name === 'http_answer_received'));
 
   // The socket opening later must not mint a second offer.
   await client.onSignallingClientConnected();
@@ -183,7 +187,7 @@ async function testAcceptedOfferSkipsTheWebSocketOffer() {
 }
 
 async function testRefusedOfferGoesOverTheWebSocketUnchanged() {
-  installFetch(() => jsonResponse(409, { error: 'whip_signalling_disabled' }));
+  installFetch(() => jsonResponse(409, { error: 'sdp_over_http_disabled' }));
   const { client, milestones, sentOffers } = createClient();
   client.startConnection();
   await flushPromises();
@@ -199,14 +203,14 @@ async function testRefusedOfferGoesOverTheWebSocketUnchanged() {
   assert.equal(sentOffers[0].dataChannelId, 0);
   assert.equal(client.signallingPath, 'ws');
   assert.deepEqual(
-    milestones.find(([name]) => name === 'whip_offer_refused'),
-    ['whip_offer_refused', { reason: 'whip_signalling_disabled', status: 409 }],
+    milestones.find(([name]) => name === 'http_offer_refused'),
+    ['http_offer_refused', { reason: 'sdp_over_http_disabled', status: 409 }],
   );
 
   // The answer arrives on the WebSocket as before.
   await client.onSignalMessage({
     actionType: SignalMessageAction.ANSWER,
-    sessionId: 'session-whip',
+    sessionId: 'session-sdp-over-http',
     payload: ANSWER,
   });
   assert.deepEqual(pc.calls.at(-1), ['setRemoteDescription', 'answer']);
@@ -222,13 +226,13 @@ async function testNetworkErrorFallsBackToTheWebSocket() {
   await flushPromises();
   assert.equal(sentOffers.length, 1);
   assert.deepEqual(
-    milestones.find(([name]) => name === 'whip_offer_refused'),
-    ['whip_offer_refused', { reason: 'network_error' }],
+    milestones.find(([name]) => name === 'http_offer_refused'),
+    ['http_offer_refused', { reason: 'network_error' }],
   );
   await client.stopConnection();
 }
 
-async function testRelayPolicyUsesWhip() {
+async function testRelayPolicyUsesSdpOverHttp() {
   const requests = installFetch(() => jsonResponse(201, ANSWER));
   const { client } = createClient({ iceTransportPolicy: 'relay' });
   client.startConnection();
@@ -238,11 +242,11 @@ async function testRelayPolicyUsesWhip() {
     FakePeerConnection.instances[0].config.iceTransportPolicy,
     'relay',
   );
-  assert.equal(client.signallingPath, 'whip');
+  assert.equal(client.signallingPath, 'http');
   await client.stopConnection();
 }
 
-async function testApiGatewaySkipsWhip() {
+async function testApiGatewaySkipsSdpOverHttp() {
   const requests = installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient({
     apiGateway: { enabled: true, baseUrl: 'https://gateway.test' },
@@ -253,8 +257,8 @@ async function testApiGatewaySkipsWhip() {
   assert.equal(FakePeerConnection.instances.length, 0);
   assert.equal(client.signallingPath, 'ws');
   assert.deepEqual(
-    milestones.find(([name]) => name === 'whip_offer_skipped'),
-    ['whip_offer_skipped', { reason: 'api_gateway' }],
+    milestones.find(([name]) => name === 'http_offer_skipped'),
+    ['http_offer_skipped', { reason: 'api_gateway' }],
   );
   await client.stopConnection();
 }
@@ -266,11 +270,11 @@ async function testGenericMilestonesCarryTheSignallingPath() {
   await flushPromises();
   assert.deepEqual(
     milestones.find(([name]) => name === 'offer_sent'),
-    ['offer_sent', { signallingPath: 'whip' }],
+    ['offer_sent', { signallingPath: 'http' }],
   );
   assert.deepEqual(
     milestones.find(([name]) => name === 'answer_received'),
-    ['answer_received', { signallingPath: 'whip' }],
+    ['answer_received', { signallingPath: 'http' }],
   );
   await client.stopConnection();
 }
@@ -286,15 +290,15 @@ async function testMalformedCreatedAnswerIsAnInvalidAnswer() {
   client.startConnection();
   await flushPromises();
   assert.deepEqual(
-    milestones.find(([name]) => name === 'whip_offer_refused'),
-    ['whip_offer_refused', { reason: 'invalid_answer', status: 201 }],
+    milestones.find(([name]) => name === 'http_offer_refused'),
+    ['http_offer_refused', { reason: 'invalid_answer', status: 201 }],
   );
   assert.equal(sentOffers.length, 1, 'falls back to the WebSocket offer');
   await client.stopConnection();
 }
 
 async function testFailureAfterTheOfferIsNotReportedAsOfferCreation() {
-  installFetch(() => jsonResponse(409, { error: 'whip_signalling_disabled' }));
+  installFetch(() => jsonResponse(409, { error: 'sdp_over_http_disabled' }));
   const { client, milestones } = createClient();
   client.signallingClient.sendOffer = async () => {
     throw new Error('socket gone');
@@ -302,17 +306,17 @@ async function testFailureAfterTheOfferIsNotReportedAsOfferCreation() {
   client.startConnection();
   await flushPromises();
   assert.ok(!milestones.some(([name]) => name === 'offer_creation_failed'));
-  const failed = milestones.find(([name]) => name === 'whip_signalling_failed');
+  const failed = milestones.find(([name]) => name === 'sdp_over_http_failed');
   assert.equal(failed?.[1].stage, 'fallback_offer');
   await client.stopConnection();
 }
 
-async function testSessionWithoutWhipSignallingNeverPosts() {
+async function testSessionWithoutSdpOverHttpNeverPosts() {
   const requests = installFetch(() => jsonResponse(201, ANSWER));
-  const { client, sentOffers } = createClient({ whipSignalling: false });
+  const { client, sentOffers } = createClient({ sdpOverHttp: false });
   client.startConnection();
   await flushPromises();
-  assert.equal(requests.length, 0, 'no POST outside the WHIP cohort');
+  assert.equal(requests.length, 0, 'no POST outside the SDP over HTTP cohort');
   assert.equal(FakePeerConnection.instances.length, 0);
   assert.equal(client.signallingPath, 'ws');
 
@@ -323,7 +327,7 @@ async function testSessionWithoutWhipSignallingNeverPosts() {
   await client.stopConnection();
 }
 
-async function testConnectedWhipAnswerRecordsItsPath() {
+async function testConnectedHttpAnswerRecordsItsPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
   client.startConnection();
@@ -335,7 +339,7 @@ async function testConnectedWhipAnswerRecordsItsPath() {
     milestones.find(([name]) => name === 'client_connection_established'),
     [
       'client_connection_established',
-      { iceConnectionState: 'connected', signallingPath: 'whip' },
+      { iceConnectionState: 'connected', signallingPath: 'http' },
     ],
   );
   await client.stopConnection();
@@ -346,14 +350,14 @@ async function main() {
   await testAcceptedOfferSkipsTheWebSocketOffer();
   await testRefusedOfferGoesOverTheWebSocketUnchanged();
   await testNetworkErrorFallsBackToTheWebSocket();
-  await testRelayPolicyUsesWhip();
-  await testApiGatewaySkipsWhip();
+  await testRelayPolicyUsesSdpOverHttp();
+  await testApiGatewaySkipsSdpOverHttp();
   await testGenericMilestonesCarryTheSignallingPath();
   await testMalformedCreatedAnswerIsAnInvalidAnswer();
   await testFailureAfterTheOfferIsNotReportedAsOfferCreation();
-  await testSessionWithoutWhipSignallingNeverPosts();
-  await testConnectedWhipAnswerRecordsItsPath();
-  console.log('whip signalling harness passed');
+  await testSessionWithoutSdpOverHttpNeverPosts();
+  await testConnectedHttpAnswerRecordsItsPath();
+  console.log('sdp over http harness passed');
 }
 
 main().catch((error) => {
