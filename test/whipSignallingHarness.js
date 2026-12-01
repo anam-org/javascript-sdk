@@ -93,6 +93,7 @@ function createClient({
   iceTransportPolicy,
   apiGateway,
   iceServers = TURN_SERVERS,
+  whipSignalling = true,
 } = {}) {
   FakePeerConnection.instances = [];
   global.RTCPeerConnection = FakePeerConnection;
@@ -118,6 +119,7 @@ function createClient({
       iceServers,
       iceTransportPolicy,
       apiGateway,
+      whipSignalling,
     },
     new PublicEventEmitter(),
     new InternalEventEmitter(),
@@ -253,6 +255,22 @@ async function testApiGatewaySkipsWhip() {
   await client.stopConnection();
 }
 
+async function testSessionWithoutWhipSignallingNeverPosts() {
+  const requests = installFetch(() => jsonResponse(201, ANSWER));
+  const { client, sentOffers } = createClient({ whipSignalling: false });
+  client.startConnection();
+  await flushPromises();
+  assert.equal(requests.length, 0, 'no POST outside the WHIP cohort');
+  assert.equal(FakePeerConnection.instances.length, 0);
+  assert.equal(client.signallingPath, 'ws');
+
+  // The offer goes over the WebSocket once it opens, as before ENGINE-39.
+  await client.onSignallingClientConnected();
+  assert.equal(requests.length, 0);
+  assert.equal(sentOffers.length, 1);
+  await client.stopConnection();
+}
+
 async function testConnectedWhipAnswerRecordsItsPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
@@ -278,6 +296,7 @@ async function main() {
   await testNetworkErrorFallsBackToTheWebSocket();
   await testRelayPolicyUsesWhip();
   await testApiGatewaySkipsWhip();
+  await testSessionWithoutWhipSignallingNeverPosts();
   await testConnectedWhipAnswerRecordsItsPath();
   console.log('whip signalling harness passed');
 }

@@ -285,6 +285,7 @@ export default class AnamClient {
       maxWsReconnectionAttempts,
       iceServers: defaultIceServers,
       iceTransportPolicy,
+      whipSignalling,
     } = clientConfig;
 
     this.sessionId = sessionId;
@@ -333,6 +334,7 @@ export default class AnamClient {
             disableInputAudio: this.clientOptions?.disableInputAudio,
           },
           apiGateway: this.clientOptions?.api?.apiGateway,
+          whipSignalling: whipSignalling === true,
           metrics: {
             showPeerConnectionStatsReport:
               this.clientOptions?.metrics?.showPeerConnectionStatsReport ??

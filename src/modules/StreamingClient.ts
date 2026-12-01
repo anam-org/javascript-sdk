@@ -75,6 +75,7 @@ export class StreamingClient {
   private iceTransportPolicy: RTCIceTransportPolicy | undefined;
   private rtcConfiguration: RTCConfiguration | undefined;
   private apiGatewayConfig: ApiGatewayConfig | undefined;
+  private whipSignalling: boolean;
   private peerConnection: RTCPeerConnection | null = null;
   private connectionEstablishedEmitted = false;
   private connectionClosedEmitted = false;
@@ -145,6 +146,7 @@ export class StreamingClient {
     this.toolCallManager = toolCallManager;
     this.connectionMilestones = connectionMilestones;
     this.apiGatewayConfig = options.apiGateway;
+    this.whipSignalling = options.whipSignalling === true;
     // initialize input audio state
     const { inputAudio } = options;
     this.inputAudioState = inputAudio.inputAudioState;
@@ -788,11 +790,12 @@ export class StreamingClient {
   }
 
   /**
-   * WHIP-style signalling (ENGINE-39) needs a plain browser fetch to the
-   * engine; an API gateway may not forward the offer POST.
+   * WHIP-style signalling (ENGINE-39) runs only for sessions whose clientConfig
+   * says so, so every other session starts exactly as before. It needs a plain
+   * browser fetch to the engine; an API gateway may not forward the offer POST.
    */
   private shouldTryWhip(): boolean {
-    if (typeof fetch !== 'function') {
+    if (!this.whipSignalling || typeof fetch !== 'function') {
       return false;
     }
     return !this.apiGatewayConfig?.enabled;
