@@ -131,6 +131,8 @@ export class StreamingClient {
   private firstRemoteIceCandidateApplied = false;
   private connectionEstablishedMilestoneRecorded = false;
   private signallingPath: SignallingPath = 'ws';
+  // Set once the engine answers the HTTP offer, until an ICE restart.
+  private skipCandidateTrickle = false;
 
   constructor(
     sessionId: string,
@@ -861,6 +863,7 @@ export class StreamingClient {
         return;
       }
       this.signallingPath = 'http';
+      this.skipCandidateTrickle = true;
       this.connectionMilestones?.record('http_answer_received');
       this.connectionMilestones?.record('answer_received', {
         signallingPath: 'http',
@@ -976,6 +979,13 @@ export class StreamingClient {
       if (this.iceRestartCandidateBuffer) {
         // Hold until the re-offer is sent (see restartIce).
         this.iceRestartCandidateBuffer.push(event.candidate);
+        return;
+      }
+      if (this.skipCandidateTrickle) {
+        // The engine answered the HTTP offer. It is ICE-lite and learns this
+        // client's address from its connectivity checks, so trickling over the
+        // WebSocket would only fill the engine's buffer for a socket that may
+        // not be open yet.
         return;
       }
       this.signallingClient.sendIceCandidate(event.candidate);
@@ -1188,6 +1198,8 @@ export class StreamingClient {
    * exhaustion or terminal signalling, falls back to the WebRTC-failure path.
    */
   private async restartIce(): Promise<void> {
+    // A restart offer goes over the WebSocket: its candidates trickle as usual.
+    this.skipCandidateTrickle = false;
     if (
       !this.peerConnection ||
       this.iceRestartInProgress ||

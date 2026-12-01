@@ -263,6 +263,28 @@ async function testApiGatewaySkipsSdpOverHttp() {
   await client.stopConnection();
 }
 
+async function testAcceptedAnswerStopsCandidateTrickle() {
+  const candidate = {
+    candidate: 'candidate:1 1 udp 1 192.0.2.9 50000 typ host',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  };
+  for (const [status, body, wantSent] of [
+    [201, ANSWER, 0],
+    [409, { error: 'sdp_over_http_disabled' }, 1],
+  ]) {
+    installFetch(() => jsonResponse(status, body));
+    const { client } = createClient();
+    const trickled = [];
+    client.signallingClient.sendIceCandidate = (c) => trickled.push(c);
+    client.startConnection();
+    await flushPromises();
+    client.onIceCandidate({ candidate });
+    assert.equal(trickled.length, wantSent, `trickled after a ${status}`);
+    await client.stopConnection();
+  }
+}
+
 async function testGenericMilestonesCarryTheSignallingPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
@@ -353,6 +375,7 @@ async function main() {
   await testRelayPolicyUsesSdpOverHttp();
   await testApiGatewaySkipsSdpOverHttp();
   await testGenericMilestonesCarryTheSignallingPath();
+  await testAcceptedAnswerStopsCandidateTrickle();
   await testMalformedCreatedAnswerIsAnInvalidAnswer();
   await testFailureAfterTheOfferIsNotReportedAsOfferCreation();
   await testSessionWithoutSdpOverHttpNeverPosts();
