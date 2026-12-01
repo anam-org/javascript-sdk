@@ -363,6 +363,109 @@ async function testStartSessionDeclaresTheCapability() {
   }
 }
 
+async function testTimedOutOfferFallsBack() {
+  const {
+    EngineApiRestClient,
+  } = require('../dist/main/modules/EngineApiRestClient');
+  const original = EngineApiRestClient.httpOfferTimeoutMs;
+  EngineApiRestClient.httpOfferTimeoutMs = 20;
+  try {
+    // A fetch that never answers and rejects when aborted, like the browser's.
+    installFetch(
+      (url, init) =>
+        new Promise((_, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          });
+        }),
+    );
+    const { client, milestones, sentOffers } = createClient();
+    client.startConnection();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await flushPromises();
+    assert.deepEqual(
+      milestones.find(([name]) => name === 'http_offer_refused'),
+      ['http_offer_refused', { reason: 'timeout' }],
+    );
+    assert.equal(sentOffers.length, 1);
+    await client.stopConnection();
+  } finally {
+    EngineApiRestClient.httpOfferTimeoutMs = original;
+  }
+}
+
+async function testInvalidCreatedAnswersFallBack() {
+  for (const body of [{ type: 'offer', sdp: 'v=0' }, { type: 'answer' }]) {
+    installFetch(() => jsonResponse(201, body));
+    const { client, milestones, sentOffers } = createClient();
+    client.startConnection();
+    await flushPromises();
+    assert.deepEqual(
+      milestones.find(([name]) => name === 'http_offer_refused'),
+      ['http_offer_refused', { reason: 'invalid_answer', status: 201 }],
+      JSON.stringify(body),
+    );
+    assert.equal(sentOffers.length, 1);
+    await client.stopConnection();
+  }
+}
+
+async function testPeerConnectionSetupFailureIsNotOfferCreation() {
+  installFetch(() => jsonResponse(201, ANSWER));
+  const { client, milestones } = createClient();
+  client.initPeerConnection = async () => {
+    throw new Error('no RTCPeerConnection');
+  };
+  client.startConnection();
+  await flushPromises();
+  assert.ok(!milestones.some(([name]) => name === 'offer_creation_failed'));
+  const failed = milestones.find(([name]) => name === 'sdp_over_http_failed');
+  assert.equal(failed?.[1].stage, 'init_peer_connection');
+  await client.stopConnection();
+}
+
+async function testPendingOfferTricklesOnlyRelayCandidates() {
+  const host = {
+    candidate: 'candidate:1 1 udp 1 192.0.2.9 50000 typ host',
+    type: 'host',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  };
+  const relay = {
+    candidate: 'candidate:2 1 udp 1 198.51.100.7 60000 typ relay',
+    type: 'relay',
+    sdpMid: '0',
+    sdpMLineIndex: 0,
+  };
+  let respond;
+  installFetch(
+    () =>
+      new Promise((resolve) => {
+        respond = resolve;
+      }),
+  );
+  const { client } = createClient();
+  const trickled = [];
+  client.signallingClient.sendIceCandidate = (c) => trickled.push(c.type);
+  client.startConnection();
+  await flushPromises();
+  client.onIceCandidate({ candidate: host });
+  client.onIceCandidate({ candidate: relay });
+  assert.deepEqual(trickled, ['relay'], 'only relay while the POST is pending');
+  respond(jsonResponse(409, { error: 'sdp_over_http_disabled' }));
+  await flushPromises();
+  await flushPromises();
+  client.onIceCandidate({ candidate: host });
+  assert.deepEqual(
+    trickled,
+    ['relay', 'host'],
+    'all candidates after a fallback',
+  );
+  await client.stopConnection();
+}
+
 async function testGenericMilestonesCarryTheSignallingPath() {
   installFetch(() => jsonResponse(201, ANSWER));
   const { client, milestones } = createClient();
@@ -453,6 +556,10 @@ async function main() {
   await testRelayPolicyUsesSdpOverHttp();
   await testApiGatewaySkipsSdpOverHttp();
   await testGenericMilestonesCarryTheSignallingPath();
+  await testTimedOutOfferFallsBack();
+  await testInvalidCreatedAnswersFallBack();
+  await testPeerConnectionSetupFailureIsNotOfferCreation();
+  await testPendingOfferTricklesOnlyRelayCandidates();
   await testSocketOpeningDuringThePostSendsNoExtraOffer();
   await testStartSessionDeclaresTheCapability();
   await testAcceptedAnswerTricklesOnlyRelayCandidates();

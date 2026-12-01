@@ -533,6 +533,10 @@ export class StreamingClient {
         // Starts the peer connection before the WebSocket opens; the socket
         // carries no offer unless the engine refuses the HTTP one.
         this.signallingPath = 'http_pending';
+        // Until the engine refuses the HTTP offer, trickle only relay
+        // candidates (see onIceCandidate); a fallback offer carries the
+        // candidates gathered so far in its SDP and then trickles the rest.
+        this.trickleRelayCandidatesOnly = true;
         void this.connectViaHttpOffer();
       } else if (this.sdpOverHttp) {
         this.connectionMilestones?.record('http_offer_skipped', {
@@ -825,12 +829,14 @@ export class StreamingClient {
   private async connectViaHttpOffer() {
     // The step that failed, so a failure after the offer exists is not reported as offer creation.
     let stage:
+      | 'init_peer_connection'
       | 'create_offer'
       | 'post_offer'
       | 'fallback_offer'
-      | 'apply_answer' = 'create_offer';
+      | 'apply_answer' = 'init_peer_connection';
     try {
       await this.initPeerConnection();
+      stage = 'create_offer';
       const pc = this.peerConnection;
       if (!pc) {
         return;
@@ -889,6 +895,7 @@ export class StreamingClient {
   // as if SDP over HTTP had never been tried.
   private async offerOverWebSocket(pc: RTCPeerConnection) {
     this.signallingPath = 'ws';
+    this.trickleRelayCandidatesOnly = false;
     if (!pc.localDescription) {
       throw new Error(
         'StreamingClient - offerOverWebSocket: local description is null',
@@ -982,10 +989,11 @@ export class StreamingClient {
         return;
       }
       if (this.trickleRelayCandidatesOnly && event.candidate.type !== 'relay') {
-        // The engine answered the HTTP offer. It is ICE-lite and learns this
-        // client's address from its connectivity checks, so only relay
-        // candidates still matter: the engine matches them to label TURN
+        // The HTTP offer is pending or answered. The engine is ICE-lite and
+        // learns this client's address from its connectivity checks, so only
+        // relay candidates matter: the engine matches them to label TURN
         // sessions. The signalling client buffers them until the socket opens.
+        // A fallback offer carries the candidates gathered so far in its SDP.
         return;
       }
       this.signallingClient.sendIceCandidate(event.candidate);

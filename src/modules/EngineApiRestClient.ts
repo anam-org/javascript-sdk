@@ -3,7 +3,6 @@ import { ApiGatewayConfig } from '../types/ApiGatewayConfig';
 // How long the HTTP offer may take before the client falls back to the
 // WebSocket offer. The engine answers without waiting for the session to be
 // ready, so a healthy answer takes one round trip.
-const HTTP_OFFER_TIMEOUT_MS = 5000;
 
 export type HttpOfferResult =
   | { accepted: true; answer: RTCSessionDescriptionInit }
@@ -31,13 +30,20 @@ export class EngineApiRestClient {
    * (feature flag off, older engine without the route, network error, timeout)
    * returns accepted: false and the caller offers over the WebSocket instead.
    */
+  // How long the HTTP offer may take before the client offers over the
+  // WebSocket instead (ENGINE-39). Static so tests can shorten it.
+  static httpOfferTimeoutMs = 5000;
+
   public async sendHttpOffer(
     signallingUrl: string,
     offer: RTCSessionDescriptionInit,
     negotiatedSessionDataChannelId?: number,
   ): Promise<HttpOfferResult> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), HTTP_OFFER_TIMEOUT_MS);
+    const timeout = setTimeout(
+      () => controller.abort(),
+      EngineApiRestClient.httpOfferTimeoutMs,
+    );
     try {
       const response = await fetch(signallingUrl, {
         method: 'POST',
@@ -61,6 +67,9 @@ export class EngineApiRestClient {
         } catch {
           // Older engines answer the unknown route with a plain-text 404.
         }
+        if (controller.signal.aborted) {
+          reason = 'timeout'; // the timeout fired while the body was read
+        }
         return { accepted: false, status: response.status, reason };
       }
       let answer: RTCSessionDescriptionInit | undefined;
@@ -73,7 +82,7 @@ export class EngineApiRestClient {
         return {
           accepted: false,
           status: response.status,
-          reason: 'invalid_answer',
+          reason: controller.signal.aborted ? 'timeout' : 'invalid_answer',
         };
       }
       return { accepted: true, answer };
