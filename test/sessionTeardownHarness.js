@@ -312,7 +312,6 @@ async function testStopWorksWithoutPromiseAllSettled() {
     await client.stopStreaming();
 
     await testRepeatStopWaitsForEveryTeardownEvenIfOneFails();
-    await testStopWorksWithoutPromiseAllSettled();
   } finally {
     Promise.allSettled = original;
   }
@@ -519,6 +518,7 @@ async function main() {
   await testVideoRestartFromCloseListenerDoesNotLockClient();
   await testMissingStreamingClientLeavesClientStopped();
   await testRepeatStopWaitsForEveryTeardownEvenIfOneFails();
+  await testStopWorksWithoutPromiseAllSettled();
   await testShutdownMetricsKeepAttemptId();
   await testSlowTeardownKeepsReplacementMetricsContext();
   await testNewSessionNeverInheritsPendingPermission();
