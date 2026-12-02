@@ -473,6 +473,13 @@ export default class AnamClient {
     videoElementId: string,
     userProvidedAudioStream?: MediaStream,
   ): Promise<void> {
+    // Check before starting an attempt, as stream() does. Checking only after
+    // the first await lets a call made while a session is stopping (e.g. from
+    // a CONNECTION_CLOSED listener) pass the check once that session is
+    // cleared, with no streaming client to start.
+    if (this._isStreaming) {
+      throw new Error('Already streaming');
+    }
     const connectionMilestones = this.startConnectionAttempt();
     if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
       console.warn(
@@ -510,13 +517,15 @@ export default class AnamClient {
       });
       throw new Error('Already streaming');
     }
-    this._isStreaming = true;
     if (!this.streamingClient) {
       connectionMilestones.publishFailure({
         failureStage: 'streaming_client_missing',
       });
       throw new Error('Failed to stream: streaming client is not available');
     }
+    // Set only once there is a client to start; otherwise isStreaming() would
+    // stay true with nothing for stopStreaming() to stop.
+    this._isStreaming = true;
 
     try {
       this.streamingClient.setMediaStreamTargetById(videoElementId);
@@ -741,8 +750,15 @@ export default class AnamClient {
     return stop;
   }
 
-  private waitForPendingStops(): Promise<void> {
-    return Promise.all(this.pendingStops.values()).then(() => undefined);
+  private async waitForPendingStops(): Promise<void> {
+    // Wait for all of them to settle, not just until the first one fails.
+    const results = await Promise.allSettled(this.pendingStops.values());
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (failed) {
+      throw failed.reason;
+    }
   }
 
   private async teardownStreamingClient(

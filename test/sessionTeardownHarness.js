@@ -225,6 +225,82 @@ async function testRepeatStopWaitsForEveryTeardown() {
   await Promise.all([oldStop, repeat]);
 }
 
+async function testVideoRestartFromCloseListenerDoesNotLockClient() {
+  const { client } = createAnamClient();
+  let restart;
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    restart = client.streamToVideoElement('video');
+  });
+  await client.stopStreaming();
+
+  await assert.rejects(restart, /Already streaming/);
+  assert.equal(client.isStreaming(), false);
+  assert.equal(client.getActiveSessionId(), null);
+
+  // The client can still start a new session.
+  const reachedStart = new Error('reached session start');
+  client.startSession = async () => {
+    throw reachedStart;
+  };
+  await assert.rejects(client.stream(), (error) => error === reachedStart);
+  // streamToVideoElement wraps session-start errors.
+  await assert.rejects(
+    client.streamToVideoElement('video'),
+    /Failed to start session/,
+  );
+  assert.equal(client.isStreaming(), false);
+}
+
+async function testMissingStreamingClientLeavesClientStopped() {
+  const { client } = createAnamClient();
+  client.streamingClient = null;
+  client.sessionId = null;
+  client._isStreaming = false;
+  client.startSessionIfNeeded = async () => {};
+
+  await assert.rejects(
+    client.streamToVideoElement('video'),
+    /streaming client is not available/,
+  );
+  assert.equal(client.isStreaming(), false);
+}
+
+async function testRepeatStopWaitsForEveryTeardownEvenIfOneFails() {
+  const shutdownA = deferred();
+  const { client } = createAnamClient(() => shutdownA.promise);
+  const error = new Error('close listener failed');
+  let thrown = false;
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    if (!thrown) {
+      thrown = true;
+      throw error;
+    }
+  });
+  const stopA = client.stopStreaming();
+  stopA.catch(() => {});
+
+  const shutdownB = deferred();
+  client.streamingClient = { stopConnection: () => shutdownB.promise };
+  client.sessionId = 'session-b';
+  client._isStreaming = true;
+  const stopB = client.stopStreaming();
+
+  let repeatSettled = false;
+  const repeat = client.stopStreaming().finally(() => {
+    repeatSettled = true;
+  });
+  repeat.catch(() => {});
+
+  shutdownA.resolve();
+  await assert.rejects(stopA, (thrownError) => thrownError === error);
+  await flushPromises();
+  assert.equal(repeatSettled, false, 'must wait for B even after A fails');
+
+  shutdownB.resolve();
+  await stopB;
+  await assert.rejects(repeat, (thrownError) => thrownError === error);
+}
+
 async function testShutdownMetricsKeepAttemptId() {
   const attemptsSeen = [];
   const { client } = createAnamClient(async () => {
@@ -423,6 +499,9 @@ async function main() {
   await testCloseListenerSeesClosingSession();
   await testCloseListenerCanStillSendMessages();
   await testRepeatStopWaitsForEveryTeardown();
+  await testVideoRestartFromCloseListenerDoesNotLockClient();
+  await testMissingStreamingClientLeavesClientStopped();
+  await testRepeatStopWaitsForEveryTeardownEvenIfOneFails();
   await testShutdownMetricsKeepAttemptId();
   await testSlowTeardownKeepsReplacementMetricsContext();
   await testNewSessionNeverInheritsPendingPermission();
