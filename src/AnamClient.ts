@@ -709,22 +709,31 @@ export default class AnamClient {
   }
 
   public async stopStreaming(): Promise<void> {
-    if (this.streamingClient) {
+    const streamingClient = this.streamingClient;
+    if (!streamingClient) {
+      return;
+    }
+    // Detach the session before emitting or awaiting anything. A
+    // CONNECTION_CLOSED listener that calls stopStreaming() again then sees
+    // no active client and returns, and a slow shutdown of this connection
+    // can't clear the state of a session started in the meantime.
+    this.streamingClient = null;
+    this.sessionId = null;
+    this.servedRegion = null;
+    setMetricsContext({
+      attemptCorrelationId: null,
+      sessionId: null,
+      organizationId: this.organizationId,
+    });
+    this._isStreaming = false;
+    try {
+      this.toolCallManager.clearSessionState();
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
         ConnectionClosedCode.NORMAL,
       );
-      this.toolCallManager.clearSessionState();
-      await this.streamingClient.stopConnection();
-      this.streamingClient = null;
-      this.sessionId = null;
-      this.servedRegion = null;
-      setMetricsContext({
-        attemptCorrelationId: null,
-        sessionId: null,
-        organizationId: this.organizationId,
-      });
-      this._isStreaming = false;
+    } finally {
+      await streamingClient.stopConnection();
     }
   }
 

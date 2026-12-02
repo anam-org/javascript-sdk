@@ -1,0 +1,245 @@
+const assert = require('node:assert/strict');
+const AnamClient = require('../dist/main/AnamClient').default;
+const { StreamingClient } = require('../dist/main/modules/StreamingClient');
+const {
+  PublicEventEmitter,
+} = require('../dist/main/modules/PublicEventEmitter');
+const {
+  InternalEventEmitter,
+} = require('../dist/main/modules/InternalEventEmitter');
+const { setClientMetricsDisabled } = require('../dist/main/lib/ClientMetrics');
+const { AnamEvent, AudioPermissionState } = require('../dist/main/types');
+
+globalThis.WebSocket ??= { OPEN: 1 };
+
+const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
+
+// ---- AnamClient.stopStreaming ----
+
+function createAnamClient(stopConnection) {
+  const payload = Buffer.from(JSON.stringify({ type: 'ephemeral' })).toString(
+    'base64url',
+  );
+  const client = new AnamClient(`header.${payload}.signature`, undefined, {
+    metrics: { disableClientMetrics: true },
+  });
+  const transport = { calls: 0 };
+  transport.stopConnection = () => {
+    transport.calls += 1;
+    return stopConnection ? stopConnection() : Promise.resolve();
+  };
+  client.streamingClient = transport;
+  client.sessionId = 'old-session';
+  client._isStreaming = true;
+  return { client, transport };
+}
+
+async function testCloseListenerThatStopsAgainDoesNotRecurse() {
+  const { client, transport } = createAnamClient();
+  const nestedStops = [];
+  let closeCount = 0;
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    closeCount += 1;
+    // Bounded so a regression fails instead of overflowing the stack.
+    if (closeCount < 3) nestedStops.push(client.stopStreaming());
+  });
+
+  await client.stopStreaming();
+  await Promise.all(nestedStops);
+  await client.stopStreaming();
+
+  assert.equal(closeCount, 1, 'CONNECTION_CLOSED must be emitted once');
+  assert.equal(transport.calls, 1, 'connection must be stopped once');
+  assert.equal(client.getActiveSessionId(), null);
+  assert.equal(client.isStreaming(), false);
+}
+
+async function testThrowingCloseListenerStillStopsTransport() {
+  const { client, transport } = createAnamClient();
+  const error = new Error('close listener failed');
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    throw error;
+  });
+
+  await assert.rejects(client.stopStreaming(), (thrown) => thrown === error);
+  assert.equal(transport.calls, 1);
+  assert.equal(client.getActiveSessionId(), null);
+  assert.equal(client.isStreaming(), false);
+  await client.stopStreaming();
+  assert.equal(transport.calls, 1);
+}
+
+async function testSlowTeardownDoesNotClearReplacementSession() {
+  let finish;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const { client, transport } = createAnamClient(() => pending);
+  const stopping = client.stopStreaming();
+  const repeatedStop = client.stopStreaming();
+
+  const replacement = { calls: 0 };
+  replacement.stopConnection = async () => {
+    replacement.calls += 1;
+  };
+  client.streamingClient = replacement;
+  client.sessionId = 'new-session';
+  client._isStreaming = true;
+
+  finish();
+  await Promise.all([stopping, repeatedStop]);
+
+  assert.equal(transport.calls, 1);
+  assert.equal(client.getActiveSessionId(), 'new-session');
+  assert.equal(client.isStreaming(), true);
+  await client.stopStreaming();
+  assert.equal(replacement.calls, 1);
+}
+
+// ---- StreamingClient microphone cleanup ----
+
+function createStreamingClient({ connectionState = 'connected' } = {}) {
+  const publicEventEmitter = new PublicEventEmitter();
+  const events = [];
+  for (const event of [
+    AnamEvent.MIC_PERMISSION_GRANTED,
+    AnamEvent.INPUT_AUDIO_DEVICE_CHANGED,
+  ]) {
+    publicEventEmitter.addListener(event, (...args) =>
+      events.push([event, ...args]),
+    );
+  }
+  const client = new StreamingClient(
+    'session-1',
+    {
+      inputAudio: {
+        inputAudioState: {
+          isMuted: false,
+          permissionState: AudioPermissionState.NOT_REQUESTED,
+        },
+      },
+      signalling: { url: { baseUrl: 'engine.test' } },
+      engine: { baseUrl: 'https://engine.test' },
+      iceServers: [],
+    },
+    publicEventEmitter,
+    new InternalEventEmitter(),
+    {
+      processToolCallStartedEvent() {},
+      processToolCallCompletedEvent() {},
+      processToolCallFailedEvent() {},
+    },
+  );
+  const added = [];
+  const pc = {
+    connectionState,
+    close() {
+      pc.connectionState = 'closed';
+    },
+    getSenders: () => [],
+    addTrack: (track, stream) => added.push([track, stream]),
+  };
+  client.peerConnection = pc;
+  return { client, events, added };
+}
+
+// getUserMedia stays pending until grant() is called, like an open prompt.
+function stubMicrophone() {
+  const streams = [];
+  let grant;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () =>
+          new Promise((resolve) => {
+            const track = {
+              kind: 'audio',
+              stopped: 0,
+              enabled: true,
+              stop() {
+                track.stopped += 1;
+              },
+              getSettings: () => ({}),
+            };
+            const stream = {
+              track,
+              getTracks: () => [track],
+              getAudioTracks: () => [track],
+            };
+            streams.push(stream);
+            grant = () => resolve(stream);
+          }),
+      },
+    },
+  });
+  return { streams, grant: () => grant() };
+}
+
+async function testLatePermissionGrantIsReleased() {
+  for (const connectionState of ['connected', 'closed']) {
+    const { client, events } = createStreamingClient({ connectionState });
+    const mic = stubMicrophone();
+    const pending = client.requestMicrophonePermissionAsync();
+    await client.stopConnection();
+    mic.grant();
+    await pending;
+
+    assert.equal(mic.streams[0].track.stopped, 1, connectionState);
+    assert.equal(client.getInputAudioStream(), null, connectionState);
+    assert.deepEqual(events, [], connectionState);
+  }
+}
+
+async function testPermissionGrantDuringCallIsAttached() {
+  const { client, events, added } = createStreamingClient();
+  const mic = stubMicrophone();
+  const pending = client.requestMicrophonePermissionAsync();
+  mic.grant();
+  await pending;
+
+  const [stream] = mic.streams;
+  assert.equal(client.getInputAudioStream(), stream);
+  assert.deepEqual(added, [[stream.track, stream]]);
+  assert.deepEqual(events, [[AnamEvent.MIC_PERMISSION_GRANTED]]);
+  assert.equal(stream.track.stopped, 0);
+
+  await client.stopConnection();
+  assert.equal(stream.track.stopped, 1);
+}
+
+async function testLateDeviceSwitchIsReleased() {
+  const { client, events } = createStreamingClient();
+  const mic = stubMicrophone();
+  const pending = client.changeAudioInputDevice('microphone-2');
+  await client.stopConnection();
+  mic.grant();
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(pending, /session stopped/);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(mic.streams[0].track.stopped, 1);
+  assert.equal(client.getInputAudioStream(), null);
+  assert.deepEqual(events, []);
+}
+
+async function main() {
+  setClientMetricsDisabled(true);
+  await testCloseListenerThatStopsAgainDoesNotRecurse();
+  await testThrowingCloseListenerStillStopsTransport();
+  await testSlowTeardownDoesNotClearReplacementSession();
+  await testLatePermissionGrantIsReleased();
+  await testPermissionGrantDuringCallIsAttached();
+  await testLateDeviceSwitchIsReleased();
+  await flushPromises();
+  console.log('session teardown harness passed');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
