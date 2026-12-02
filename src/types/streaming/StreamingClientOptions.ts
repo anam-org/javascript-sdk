@@ -11,6 +11,8 @@ export interface StreamingClientOptions {
   rtcConfiguration?: RTCConfiguration;
   inputAudio: InputAudioOptions;
   apiGateway?: ApiGatewayConfig;
+  /** From the session's clientConfig; offer over HTTP only when true (ENGINE-39). */
+  sdpOverHttp?: boolean;
   metrics?: {
     showPeerConnectionStatsReport?: boolean;
     peerConnectionStatsReportOutputFormat?: 'console' | 'json';
