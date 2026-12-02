@@ -750,15 +750,25 @@ export default class AnamClient {
     return stop;
   }
 
-  private async waitForPendingStops(): Promise<void> {
-    // Wait for all of them to settle, not just until the first one fails.
-    const results = await Promise.allSettled(this.pendingStops.values());
-    const failed = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    if (failed) {
-      throw failed.reason;
+  private waitForPendingStops(): Promise<void> {
+    if (this.pendingStops.size === 0) {
+      return Promise.resolve();
     }
+    // Wait for all of them to settle, not just until the first one fails,
+    // then reject with the first error. ES2015 only: the build targets
+    // es2015, so Promise.allSettled may be missing at runtime.
+    const settled = Array.from(this.pendingStops.values(), (stop) =>
+      stop.then(
+        () => undefined,
+        (error: unknown) => ({ error }),
+      ),
+    );
+    return Promise.all(settled).then((results) => {
+      const failed = results.find((result) => result !== undefined);
+      if (failed) {
+        throw failed.error;
+      }
+    });
   }
 
   private async teardownStreamingClient(

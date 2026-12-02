@@ -301,6 +301,23 @@ async function testRepeatStopWaitsForEveryTeardownEvenIfOneFails() {
   await assert.rejects(repeat, (thrownError) => thrownError === error);
 }
 
+async function testStopWorksWithoutPromiseAllSettled() {
+  // The build targets es2015; older runtimes (e.g. Safari < 13) lack it.
+  const original = Promise.allSettled;
+  delete Promise.allSettled;
+  try {
+    // A cleanup handler that stops a client that never started.
+    const { client } = createAnamClient();
+    client.streamingClient = null;
+    await client.stopStreaming();
+
+    await testRepeatStopWaitsForEveryTeardownEvenIfOneFails();
+    await testStopWorksWithoutPromiseAllSettled();
+  } finally {
+    Promise.allSettled = original;
+  }
+}
+
 async function testShutdownMetricsKeepAttemptId() {
   const attemptsSeen = [];
   const { client } = createAnamClient(async () => {
