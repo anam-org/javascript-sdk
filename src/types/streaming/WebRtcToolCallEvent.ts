@@ -4,7 +4,7 @@ export interface WebRtcToolCallEventBase {
   tool_call_id: string; //	Unique ID for this tool call event (from the LLM)
   tool_name: string; // The tool name (e.g., "redirect")
   tool_type: string; // The tool type (e.g., "client" or "server")
-  tool_subtype?: string; // The tool subtype (e.g. "webhook" or "rag") for server tools
+  tool_subtype?: string; // For server tools: "webhook", "rag" or "mcp" (a tool on an MCP server). New values can be added, so handle ones you don't know.
   arguments: Record<string, any>; // LLM-generated parameters for this tool call
   timestamp: string; // ISO timestamp when event was created
   timestamp_user_action: string; // ISO timestamp of user action that triggered this

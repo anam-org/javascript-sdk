@@ -5,6 +5,10 @@ export interface ToolCallStartedPayload {
   toolCallId: string;
   toolName: string;
   toolType: string;
+  /**
+   * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
+   * an MCP server). New values can be added, so handle ones you don't know.
+   */
   toolSubtype?: string;
   arguments: Record<string, any>;
   timestamp: string;
@@ -18,6 +22,10 @@ export interface ToolCallCompletedPayload {
   toolCallId: string;
   toolName: string;
   toolType: string;
+  /**
+   * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
+   * an MCP server). New values can be added, so handle ones you don't know.
+   */
   toolSubtype?: string;
   result: any;
   executionTime: number; // ms
@@ -42,6 +50,10 @@ export interface ToolCallFailedPayload {
   toolCallId: string;
   toolName: string;
   toolType: string;
+  /**
+   * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
+   * an MCP server). New values can be added, so handle ones you don't know.
+   */
   toolSubtype?: string;
   errorMessage: string;
   executionTime: number; // ms
