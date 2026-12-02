@@ -58,6 +58,9 @@ export const setMetricsContext = (context: Partial<AnamMetricsContext>) => {
   anamMetricsContext = { ...anamMetricsContext, ...context };
 };
 
+export const getMetricsContext = (): Readonly<AnamMetricsContext> =>
+  anamMetricsContext;
+
 export interface ClientMetricPayload {
   name: string;
   value: string | number;

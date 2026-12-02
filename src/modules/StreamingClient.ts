@@ -434,9 +434,17 @@ export class StreamingClient {
       // Request new audio stream with the new device ID
       const audioConstraints = buildInputAudioConstraints(normalizedDeviceId);
 
-      this.inputAudioStream = await navigator.mediaDevices.getUserMedia({
+      const inputAudioStream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
+
+      // The session may have stopped while the device was opening. Release
+      // the new stream instead of keeping a microphone open after shutdown.
+      if (this.iceRestartStopped || !this.peerConnection) {
+        inputAudioStream.getTracks().forEach((track) => track.stop());
+        throw new Error('the session stopped while the device was opening');
+      }
+      this.inputAudioStream = inputAudioStream;
 
       // Update the stored device ID
       this.audioDeviceId = normalizedDeviceId;
@@ -455,7 +463,10 @@ export class StreamingClient {
         normalizedDeviceId,
       );
     } catch (error) {
-      console.error('Failed to change audio input device:', error);
+      // A switch that finishes after shutdown is expected, not a failure.
+      if (!this.iceRestartStopped) {
+        console.error('Failed to change audio input device:', error);
+      }
       throw new Error(
         `StreamingClient - changeAudioInputDevice: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1648,9 +1659,23 @@ export class StreamingClient {
     try {
       const audioConstraints = buildInputAudioConstraints(this.audioDeviceId);
 
-      this.inputAudioStream = await navigator.mediaDevices.getUserMedia({
+      const inputAudioStream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
+
+      // Permission can resolve after the session stopped (e.g. the user ended
+      // the call while the prompt was open). Release the stream instead of
+      // keeping a microphone open after shutdown.
+      if (this.iceRestartStopped || !this.peerConnection) {
+        inputAudioStream.getTracks().forEach((track) => track.stop());
+        // Leaving PENDING behind would make a later request return early.
+        this.inputAudioState = {
+          ...this.inputAudioState,
+          permissionState: AudioPermissionState.NOT_REQUESTED,
+        };
+        return;
+      }
+      this.inputAudioStream = inputAudioStream;
 
       this.inputAudioState = {
         ...this.inputAudioState,
