@@ -179,7 +179,50 @@ async function testCloseListenerSeesClosingSession() {
     },
   ]);
   assert.equal(client.getActiveSessionId(), null);
+  assert.equal(client.getActiveSessionRegion(), null);
   assert.equal(client.isStreaming(), false);
+}
+
+async function testCloseListenerCanStillSendMessages() {
+  const { client, transport } = createAnamClient();
+  const sent = [];
+  transport.sendDataMessage = (message) => sent.push(JSON.parse(message));
+  let laterListenerRan = false;
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    if (client.isStreaming()) client.sendUserMessage('bye');
+  });
+  client.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    laterListenerRan = true;
+  });
+  await client.stopStreaming();
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].content, 'bye');
+  assert.equal(laterListenerRan, true);
+}
+
+async function testRepeatStopWaitsForEveryTeardown() {
+  const oldShutdown = deferred();
+  const { client } = createAnamClient(() => oldShutdown.promise);
+  const oldStop = client.stopStreaming();
+
+  // A replacement session starts and is stopped while the old one is still
+  // shutting down.
+  const replacement = { stopConnection: async () => {} };
+  client.streamingClient = replacement;
+  client.sessionId = 'new-session';
+  client._isStreaming = true;
+  await client.stopStreaming();
+
+  let repeatSettled = false;
+  const repeat = client.stopStreaming().then(() => {
+    repeatSettled = true;
+  });
+  await flushPromises();
+  assert.equal(repeatSettled, false, 'must wait for the old teardown too');
+
+  oldShutdown.resolve();
+  await Promise.all([oldStop, repeat]);
 }
 
 async function testShutdownMetricsKeepAttemptId() {
@@ -378,6 +421,8 @@ async function main() {
   await testCloseMetricKeepsSessionTags();
   await testRepeatStopWaitsForTeardownInProgress();
   await testCloseListenerSeesClosingSession();
+  await testCloseListenerCanStillSendMessages();
+  await testRepeatStopWaitsForEveryTeardown();
   await testShutdownMetricsKeepAttemptId();
   await testSlowTeardownKeepsReplacementMetricsContext();
   await testNewSessionNeverInheritsPendingPermission();

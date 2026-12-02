@@ -64,8 +64,8 @@ export default class AnamClient {
   private apiClient: CoreApiRestClient;
 
   private _isStreaming = false;
-  // The stopStreaming() call in progress, returned to repeat callers.
-  private pendingStop: Promise<void> | null = null;
+  // Every stopStreaming() teardown still running, by the client it stops.
+  private readonly pendingStops = new Map<StreamingClient, Promise<void>>();
 
   constructor(
     sessionToken: string | undefined,
@@ -713,27 +713,21 @@ export default class AnamClient {
 
   public stopStreaming(): Promise<void> {
     const streamingClient = this.streamingClient;
-    if (!streamingClient) {
-      // A repeat call waits for the teardown in progress, so a caller that
-      // awaits it knows the microphone and connection are released.
-      return this.pendingStop ?? Promise.resolve();
+    if (!streamingClient || this.pendingStops.has(streamingClient)) {
+      // A repeat call, including one from a CONNECTION_CLOSED listener, waits
+      // for every teardown still running instead of emitting again, so a
+      // caller that awaits it knows each microphone and connection is
+      // released.
+      return this.waitForPendingStops();
     }
-    // Detach the client before emitting. A CONNECTION_CLOSED listener that
-    // calls stopStreaming() again then gets the teardown in progress instead
-    // of emitting again.
-    this.streamingClient = null;
     let settle!: { resolve: () => void; reject: (error: unknown) => void };
     const stop = new Promise<void>((resolve, reject) => {
       settle = { resolve, reject };
     });
-    this.pendingStop = stop;
-    // Clear before settling, so code that runs once this stop settles never
-    // gets it back from a later call.
-    const done = () => {
-      if (this.pendingStop === stop) {
-        this.pendingStop = null;
-      }
-    };
+    this.pendingStops.set(streamingClient, stop);
+    // Remove before settling, so code that runs once this stop settles never
+    // waits on it again.
+    const done = () => this.pendingStops.delete(streamingClient);
     this.teardownStreamingClient(streamingClient).then(
       () => {
         done();
@@ -747,14 +741,19 @@ export default class AnamClient {
     return stop;
   }
 
+  private waitForPendingStops(): Promise<void> {
+    return Promise.all(this.pendingStops.values()).then(() => undefined);
+  }
+
   private async teardownStreamingClient(
     streamingClient: StreamingClient,
   ): Promise<void> {
     const closingAttemptId = getMetricsContext().attemptCorrelationId;
     try {
       this.toolCallManager.clearSessionState();
-      // Close listeners still see the closing session, as on the transport
-      // close paths, and stream() still reports "Already streaming".
+      // Close listeners still see the closing session as on the transport
+      // close paths: isStreaming() is true, messages can still be sent, and
+      // stream() reports "Already streaming".
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
         ConnectionClosedCode.NORMAL,
@@ -762,6 +761,9 @@ export default class AnamClient {
     } finally {
       // Clear before awaiting so a slow shutdown can't clear the state of a
       // session started in the meantime.
+      if (this.streamingClient === streamingClient) {
+        this.streamingClient = null;
+      }
       this.sessionId = null;
       this.servedRegion = null;
       this._isStreaming = false;
