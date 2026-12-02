@@ -7,7 +7,10 @@ const {
 const {
   InternalEventEmitter,
 } = require('../dist/main/modules/InternalEventEmitter');
-const { setClientMetricsDisabled } = require('../dist/main/lib/ClientMetrics');
+const {
+  setClientMetricsDisabled,
+  setMetricsContext,
+} = require('../dist/main/lib/ClientMetrics');
 const { AnamEvent, AudioPermissionState } = require('../dist/main/types');
 
 globalThis.WebSocket ??= { OPEN: 1 };
@@ -94,6 +97,34 @@ async function testSlowTeardownDoesNotClearReplacementSession() {
   assert.equal(client.isStreaming(), true);
   await client.stopStreaming();
   assert.equal(replacement.calls, 1);
+}
+
+async function testCloseMetricKeepsSessionTags() {
+  const { client } = createAnamClient();
+  const bodies = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return { ok: true };
+  };
+  setClientMetricsDisabled(false);
+  setMetricsContext({
+    sessionId: 'old-session',
+    attemptCorrelationId: 'old-attempt',
+  });
+  try {
+    await client.stopStreaming();
+  } finally {
+    setClientMetricsDisabled(true);
+    globalThis.fetch = originalFetch;
+  }
+
+  const closed = bodies.find(
+    (body) => body.name === 'client_connection_closed',
+  );
+  assert.ok(closed, 'close metric must be sent');
+  assert.equal(closed.tags.sessionId, 'old-session');
+  assert.equal(closed.tags.attemptCorrelationId, 'old-attempt');
 }
 
 // ---- StreamingClient microphone cleanup ----
@@ -215,13 +246,15 @@ async function testLateDeviceSwitchIsReleased() {
   await client.stopConnection();
   mic.grant();
 
+  const errors = [];
   const originalError = console.error;
-  console.error = () => {};
+  console.error = (...args) => errors.push(args);
   try {
     await assert.rejects(pending, /session stopped/);
   } finally {
     console.error = originalError;
   }
+  assert.deepEqual(errors, [], 'an expected late switch must not log errors');
   assert.equal(mic.streams[0].track.stopped, 1);
   assert.equal(client.getInputAudioStream(), null);
   assert.deepEqual(events, []);
@@ -232,6 +265,7 @@ async function main() {
   await testCloseListenerThatStopsAgainDoesNotRecurse();
   await testThrowingCloseListenerStillStopsTransport();
   await testSlowTeardownDoesNotClearReplacementSession();
+  await testCloseMetricKeepsSessionTags();
   await testLatePermissionGrantIsReleased();
   await testPermissionGrantDuringCallIsAttached();
   await testLateDeviceSwitchIsReleased();

@@ -720,11 +720,6 @@ export default class AnamClient {
     this.streamingClient = null;
     this.sessionId = null;
     this.servedRegion = null;
-    setMetricsContext({
-      attemptCorrelationId: null,
-      sessionId: null,
-      organizationId: this.organizationId,
-    });
     this._isStreaming = false;
     try {
       this.toolCallManager.clearSessionState();
@@ -733,6 +728,13 @@ export default class AnamClient {
         ConnectionClosedCode.NORMAL,
       );
     } finally {
+      // Reset after the emit so the close metric keeps this session's tags,
+      // and before awaiting so it can't clobber a replacement session's.
+      setMetricsContext({
+        attemptCorrelationId: null,
+        sessionId: null,
+        organizationId: this.organizationId,
+      });
       await streamingClient.stopConnection();
     }
   }

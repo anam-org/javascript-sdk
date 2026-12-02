@@ -463,7 +463,10 @@ export class StreamingClient {
         normalizedDeviceId,
       );
     } catch (error) {
-      console.error('Failed to change audio input device:', error);
+      // A switch that finishes after shutdown is expected, not a failure.
+      if (!this.iceRestartStopped) {
+        console.error('Failed to change audio input device:', error);
+      }
       throw new Error(
         `StreamingClient - changeAudioInputDevice: ${error instanceof Error ? error.message : String(error)}`,
       );
