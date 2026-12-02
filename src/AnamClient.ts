@@ -8,6 +8,7 @@ import {
   setClientMetricsApiGateway,
   setClientMetricsBaseUrl,
   setClientMetricsDisabled,
+  getMetricsContext,
   setMetricsContext,
 } from './lib/ClientMetrics';
 import { generateCorrelationId } from './lib/correlationId';
@@ -63,6 +64,8 @@ export default class AnamClient {
   private apiClient: CoreApiRestClient;
 
   private _isStreaming = false;
+  // The stopStreaming() call in progress, returned to repeat callers.
+  private pendingStop: Promise<void> | null = null;
 
   constructor(
     sessionToken: string | undefined,
@@ -326,7 +329,7 @@ export default class AnamClient {
           iceTransportPolicy,
           rtcConfiguration: this.clientOptions?.rtcConfiguration,
           inputAudio: {
-            inputAudioState: this.inputAudioState,
+            inputAudioState: this.inputAudioStateForNewSession(),
             userProvidedMediaStream: this.clientOptions?.disableInputAudio
               ? undefined
               : userProvidedAudioStream,
@@ -708,34 +711,73 @@ export default class AnamClient {
     }
   }
 
-  public async stopStreaming(): Promise<void> {
+  public stopStreaming(): Promise<void> {
     const streamingClient = this.streamingClient;
     if (!streamingClient) {
-      return;
+      // A repeat call waits for the teardown in progress, so a caller that
+      // awaits it knows the microphone and connection are released.
+      return this.pendingStop ?? Promise.resolve();
     }
-    // Detach the session before emitting or awaiting anything. A
-    // CONNECTION_CLOSED listener that calls stopStreaming() again then sees
-    // no active client and returns, and a slow shutdown of this connection
-    // can't clear the state of a session started in the meantime.
+    // Detach the client before emitting. A CONNECTION_CLOSED listener that
+    // calls stopStreaming() again then gets the teardown in progress instead
+    // of emitting again.
     this.streamingClient = null;
-    this.sessionId = null;
-    this.servedRegion = null;
-    this._isStreaming = false;
+    let settle!: { resolve: () => void; reject: (error: unknown) => void };
+    const stop = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    this.pendingStop = stop;
+    // Clear before settling, so code that runs once this stop settles never
+    // gets it back from a later call.
+    const done = () => {
+      if (this.pendingStop === stop) {
+        this.pendingStop = null;
+      }
+    };
+    this.teardownStreamingClient(streamingClient).then(
+      () => {
+        done();
+        settle.resolve();
+      },
+      (error: unknown) => {
+        done();
+        settle.reject(error);
+      },
+    );
+    return stop;
+  }
+
+  private async teardownStreamingClient(
+    streamingClient: StreamingClient,
+  ): Promise<void> {
+    const closingAttemptId = getMetricsContext().attemptCorrelationId;
     try {
       this.toolCallManager.clearSessionState();
+      // Close listeners still see the closing session, as on the transport
+      // close paths, and stream() still reports "Already streaming".
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
         ConnectionClosedCode.NORMAL,
       );
     } finally {
-      // Reset after the emit so the close metric keeps this session's tags,
-      // and before awaiting so it can't clobber a replacement session's.
-      setMetricsContext({
-        attemptCorrelationId: null,
-        sessionId: null,
-        organizationId: this.organizationId,
-      });
-      await streamingClient.stopConnection();
+      // Clear before awaiting so a slow shutdown can't clear the state of a
+      // session started in the meantime.
+      this.sessionId = null;
+      this.servedRegion = null;
+      this._isStreaming = false;
+      try {
+        await streamingClient.stopConnection();
+      } finally {
+        // Reset after shutdown so its last metrics (e.g. the final heartbeat)
+        // keep this attempt's tags, and only if no new attempt has started.
+        if (getMetricsContext().attemptCorrelationId === closingAttemptId) {
+          setMetricsContext({
+            attemptCorrelationId: null,
+            sessionId: null,
+            organizationId: this.organizationId,
+          });
+        }
+      }
     }
   }
 
@@ -750,6 +792,18 @@ export default class AnamClient {
 
   public getPersonaConfig(): PersonaConfig | undefined {
     return this.personaConfig;
+  }
+
+  // A PENDING state copied from an earlier session is stale: a new client has
+  // no request in flight, and PENDING would stop it from asking at all.
+  private inputAudioStateForNewSession(): InputAudioState {
+    if (this.inputAudioState.permissionState === AudioPermissionState.PENDING) {
+      this.inputAudioState = {
+        ...this.inputAudioState,
+        permissionState: AudioPermissionState.NOT_REQUESTED,
+      };
+    }
+    return this.inputAudioState;
   }
 
   public getInputAudioState(): InputAudioState {

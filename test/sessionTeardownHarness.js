@@ -8,10 +8,15 @@ const {
   InternalEventEmitter,
 } = require('../dist/main/modules/InternalEventEmitter');
 const {
+  getMetricsContext,
   setClientMetricsDisabled,
   setMetricsContext,
 } = require('../dist/main/lib/ClientMetrics');
-const { AnamEvent, AudioPermissionState } = require('../dist/main/types');
+const {
+  AnamEvent,
+  AudioPermissionState,
+  ConnectionClosedCode,
+} = require('../dist/main/types');
 
 globalThis.WebSocket ??= { OPEN: 1 };
 
@@ -127,6 +132,106 @@ async function testCloseMetricKeepsSessionTags() {
   assert.equal(closed.tags.attemptCorrelationId, 'old-attempt');
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+async function testRepeatStopWaitsForTeardownInProgress() {
+  const shutdown = deferred();
+  const { client, transport } = createAnamClient(() => shutdown.promise);
+  const first = client.stopStreaming();
+  let repeatSettled = false;
+  const repeat = client.stopStreaming().then(() => {
+    repeatSettled = true;
+  });
+  await flushPromises();
+  assert.equal(repeatSettled, false, 'repeat stop must wait for shutdown');
+
+  shutdown.resolve();
+  await Promise.all([first, repeat]);
+  assert.equal(transport.calls, 1);
+  await client.stopStreaming();
+  assert.equal(transport.calls, 1);
+}
+
+async function testCloseListenerSeesClosingSession() {
+  const { client } = createAnamClient();
+  client.servedRegion = 'eu';
+  const seen = [];
+  client.addListener(AnamEvent.CONNECTION_CLOSED, (code) => {
+    seen.push({
+      code,
+      sessionId: client.getActiveSessionId(),
+      streaming: client.isStreaming(),
+    });
+  });
+  await client.stopStreaming();
+
+  assert.deepEqual(seen, [
+    {
+      code: ConnectionClosedCode.NORMAL,
+      sessionId: 'old-session',
+      streaming: true,
+    },
+  ]);
+  assert.equal(client.getActiveSessionId(), null);
+  assert.equal(client.isStreaming(), false);
+}
+
+async function testShutdownMetricsKeepAttemptId() {
+  const attemptsSeen = [];
+  const { client } = createAnamClient(async () => {
+    // e.g. the final heartbeat, flushed during shutdown
+    attemptsSeen.push(getMetricsContext().attemptCorrelationId);
+  });
+  setMetricsContext({
+    sessionId: 'old-session',
+    attemptCorrelationId: 'old-attempt',
+  });
+  await client.stopStreaming();
+
+  assert.deepEqual(attemptsSeen, ['old-attempt']);
+  assert.equal(getMetricsContext().attemptCorrelationId, null);
+  assert.equal(getMetricsContext().sessionId, null);
+}
+
+async function testSlowTeardownKeepsReplacementMetricsContext() {
+  const shutdown = deferred();
+  const { client } = createAnamClient(() => shutdown.promise);
+  setMetricsContext({
+    sessionId: 'old-session',
+    attemptCorrelationId: 'old-attempt',
+  });
+  const stopping = client.stopStreaming();
+  // A replacement attempt starts while the old one is still shutting down.
+  setMetricsContext({
+    sessionId: 'new-session',
+    attemptCorrelationId: 'new-attempt',
+  });
+  shutdown.resolve();
+  await stopping;
+
+  assert.equal(getMetricsContext().attemptCorrelationId, 'new-attempt');
+  assert.equal(getMetricsContext().sessionId, 'new-session');
+  setMetricsContext({ sessionId: null, attemptCorrelationId: null });
+}
+
+async function testNewSessionNeverInheritsPendingPermission() {
+  const { client } = createAnamClient();
+  client.inputAudioState = {
+    isMuted: true,
+    permissionState: AudioPermissionState.PENDING,
+  };
+  assert.deepEqual(client.inputAudioStateForNewSession(), {
+    isMuted: true,
+    permissionState: AudioPermissionState.NOT_REQUESTED,
+  });
+}
+
 // ---- StreamingClient microphone cleanup ----
 
 function createStreamingClient({ connectionState = 'connected' } = {}) {
@@ -219,6 +324,11 @@ async function testLatePermissionGrantIsReleased() {
     assert.equal(mic.streams[0].track.stopped, 1, connectionState);
     assert.equal(client.getInputAudioStream(), null, connectionState);
     assert.deepEqual(events, [], connectionState);
+    assert.equal(
+      client.getInputAudioState().permissionState,
+      AudioPermissionState.NOT_REQUESTED,
+      'a late grant must not leave the state PENDING',
+    );
   }
 }
 
@@ -266,6 +376,11 @@ async function main() {
   await testThrowingCloseListenerStillStopsTransport();
   await testSlowTeardownDoesNotClearReplacementSession();
   await testCloseMetricKeepsSessionTags();
+  await testRepeatStopWaitsForTeardownInProgress();
+  await testCloseListenerSeesClosingSession();
+  await testShutdownMetricsKeepAttemptId();
+  await testSlowTeardownKeepsReplacementMetricsContext();
+  await testNewSessionNeverInheritsPendingPermission();
   await testLatePermissionGrantIsReleased();
   await testPermissionGrantDuringCallIsAttached();
   await testLateDeviceSwitchIsReleased();

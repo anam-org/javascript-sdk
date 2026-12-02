@@ -1668,6 +1668,11 @@ export class StreamingClient {
       // keeping a microphone open after shutdown.
       if (this.iceRestartStopped || !this.peerConnection) {
         inputAudioStream.getTracks().forEach((track) => track.stop());
+        // Leave PENDING behind and a later request would return early.
+        this.inputAudioState = {
+          ...this.inputAudioState,
+          permissionState: AudioPermissionState.NOT_REQUESTED,
+        };
         return;
       }
       this.inputAudioStream = inputAudioStream;
