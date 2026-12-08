@@ -34,6 +34,14 @@ export type EventCallbacks = {
     failure: MessageDeliveryFailure,
   ) => void;
   [AnamEvent.SESSION_READY]: (sessionId: string) => void;
+  /**
+   * A warning from Anam about this session, as plain text for a person to
+   * read. Among others, the session sends one when it starts without the tools
+   * of an MCP server: the server couldn't be reached, its sign-in needs
+   * renewing, or some of its selected tools were left out. The session carries
+   * on without them. The text can change, so show or log it rather than
+   * matching on it.
+   */
   [AnamEvent.SERVER_WARNING]: (message: string) => void;
   [AnamEvent.MIC_PERMISSION_PENDING]: () => void;
   [AnamEvent.MIC_PERMISSION_GRANTED]: () => void;
