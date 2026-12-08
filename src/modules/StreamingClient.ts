@@ -53,6 +53,12 @@ const MAX_ICE_RESTART_ATTEMPTS = 3;
 const ICE_DISCONNECTED_GRACE_MS = 2000;
 const ICE_RESTART_WATCHDOG_MS = 3000;
 const ENSURE_WS_OPEN_TIMEOUT_MS = 5000;
+
+// How the first offer reached the engine (ENGINE-39):
+// - 'ws': the WebSocket offer, the default and the fallback;
+// - 'http_pending': the HTTP offer is in flight;
+// - 'http': the engine answered the HTTP offer.
+type SignallingPath = 'ws' | 'http_pending' | 'http';
 const MEDIA_FAILURE_REASON_CODES = new Set([
   'user_never_established_webrtc_connection',
   'webrtc_dtls_failed',
@@ -69,6 +75,7 @@ export class StreamingClient {
   private iceTransportPolicy: RTCIceTransportPolicy | undefined;
   private rtcConfiguration: RTCConfiguration | undefined;
   private apiGatewayConfig: ApiGatewayConfig | undefined;
+  private sdpOverHttp: boolean;
   private peerConnection: RTCPeerConnection | null = null;
   private connectionEstablishedEmitted = false;
   private connectionClosedEmitted = false;
@@ -123,6 +130,9 @@ export class StreamingClient {
   private firstRemoteIceCandidateReceived = false;
   private firstRemoteIceCandidateApplied = false;
   private connectionEstablishedMilestoneRecorded = false;
+  private signallingPath: SignallingPath = 'ws';
+  // Set once the engine answers the HTTP offer, until an ICE restart.
+  private trickleRelayCandidatesOnly = false;
 
   constructor(
     sessionId: string,
@@ -138,6 +148,7 @@ export class StreamingClient {
     this.toolCallManager = toolCallManager;
     this.connectionMilestones = connectionMilestones;
     this.apiGatewayConfig = options.apiGateway;
+    this.sdpOverHttp = options.sdpOverHttp === true;
     // initialize input audio state
     const { inputAudio } = options;
     this.inputAudioState = inputAudio.inputAudioState;
@@ -423,9 +434,17 @@ export class StreamingClient {
       // Request new audio stream with the new device ID
       const audioConstraints = buildInputAudioConstraints(normalizedDeviceId);
 
-      this.inputAudioStream = await navigator.mediaDevices.getUserMedia({
+      const inputAudioStream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
+
+      // The session may have stopped while the device was opening. Release
+      // the new stream instead of keeping a microphone open after shutdown.
+      if (this.iceRestartStopped || !this.peerConnection) {
+        inputAudioStream.getTracks().forEach((track) => track.stop());
+        throw new Error('the session stopped while the device was opening');
+      }
+      this.inputAudioStream = inputAudioStream;
 
       // Update the stored device ID
       this.audioDeviceId = normalizedDeviceId;
@@ -444,7 +463,10 @@ export class StreamingClient {
         normalizedDeviceId,
       );
     } catch (error) {
-      console.error('Failed to change audio input device:', error);
+      // A switch that finishes after shutdown is expected, not a failure.
+      if (!this.iceRestartStopped) {
+        console.error('Failed to change audio input device:', error);
+      }
       throw new Error(
         `StreamingClient - changeAudioInputDevice: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -517,6 +539,21 @@ export class StreamingClient {
       this.resetAttemptScopedMilestoneState();
       this.connectionClosedEmitted = false;
       this.connectionMilestones?.record('connection_start_requested');
+      const sdpOverHttpSkipReason = this.sdpOverHttpSkipReason();
+      if (this.sdpOverHttp && sdpOverHttpSkipReason === undefined) {
+        // Starts the peer connection before the WebSocket opens; the socket
+        // carries no offer unless the engine refuses the HTTP one.
+        this.signallingPath = 'http_pending';
+        // Until the engine refuses the HTTP offer, trickle only relay
+        // candidates (see onIceCandidate); a fallback offer carries the
+        // candidates gathered so far in its SDP and then trickles the rest.
+        this.trickleRelayCandidatesOnly = true;
+        void this.connectViaHttpOffer();
+      } else if (this.sdpOverHttp) {
+        this.connectionMilestones?.record('http_offer_skipped', {
+          reason: sdpOverHttpSkipReason,
+        });
+      }
       // start the connection
       this.signallingClient.connect();
     } catch (error) {
@@ -642,40 +679,10 @@ export class StreamingClient {
     }
     switch (signalMessage.actionType) {
       case SignalMessageAction.ANSWER: {
-        this.connectionMilestones?.record('answer_received');
-        const answer = signalMessage.payload as RTCSessionDescriptionInit;
-        if (this.peerConnection.signalingState !== 'have-local-offer') {
-          // Late answer to a superseded / rolled-back restart offer — ignore it so
-          // it cannot be applied in a stable state or against a different offer.
-          break;
-        }
-        // Before setRemoteDescription, so the channel has handlers before it can open.
-        this.resolveSessionDataChannel(signalMessage.payload);
-        try {
-          await this.peerConnection.setRemoteDescription(answer);
-        } catch (err) {
-          console.error(
-            'StreamingClient - setRemoteDescription(answer) failed',
-            err,
-          );
-          if (
-            !this.connectionEstablishedEmitted &&
-            !this.isAwaitingRestartAnswer()
-          ) {
-            // Initial-connection answer: no restart watchdog will retry, so
-            // surface the failure instead of hanging the connection. Once the
-            // session has been established, any answer is a restart answer
-            // (even if ICE recovered on its own and cleared the restart flags
-            // before it arrived) — ICE-failure handling owns recovery then.
-            this.handleWebrtcFailure(err);
-          }
-          break; // restart answers: let the ICE restart watchdog retry
-        }
-        this.connectionMilestones?.record('remote_description_set');
-        this.connectionReceivedAnswer = true;
-        this.onAnswerAccepted();
-        // flush the remote buffer
-        await this.flushRemoteIceCandidateBuffer();
+        this.connectionMilestones?.record('answer_received', {
+          signallingPath: 'ws',
+        });
+        await this.applyAnswer(signalMessage.payload);
         break;
       }
       case SignalMessageAction.ICE_CANDIDATE: {
@@ -762,7 +769,162 @@ export class StreamingClient {
     }
   }
 
+  /**
+   * Applies an answer from the WebSocket or from the SDP over HTTP response. Returns
+   * whether the remote description was set.
+   */
+  private async applyAnswer(payload: unknown): Promise<boolean> {
+    if (!this.peerConnection) {
+      return false;
+    }
+    const answer = payload as RTCSessionDescriptionInit;
+    if (this.peerConnection.signalingState !== 'have-local-offer') {
+      // Late answer to a superseded / rolled-back restart offer — ignore it so
+      // it cannot be applied in a stable state or against a different offer.
+      return false;
+    }
+    // Before setRemoteDescription, so the channel has handlers before it can open.
+    this.resolveSessionDataChannel(payload);
+    try {
+      await this.peerConnection.setRemoteDescription(answer);
+    } catch (err) {
+      console.error(
+        'StreamingClient - setRemoteDescription(answer) failed',
+        err,
+      );
+      if (
+        !this.connectionEstablishedEmitted &&
+        !this.isAwaitingRestartAnswer()
+      ) {
+        // Initial-connection answer: no restart watchdog will retry, so
+        // surface the failure instead of hanging the connection. Once the
+        // session has been established, any answer is a restart answer
+        // (even if ICE recovered on its own and cleared the restart flags
+        // before it arrived) — ICE-failure handling owns recovery then.
+        this.handleWebrtcFailure(err);
+      }
+      return false; // restart answers: let the ICE restart watchdog retry
+    }
+    this.connectionMilestones?.record('remote_description_set');
+    this.connectionReceivedAnswer = true;
+    this.onAnswerAccepted();
+    // flush the remote buffer
+    await this.flushRemoteIceCandidateBuffer();
+    return true;
+  }
+
+  /**
+   * SDP over HTTP (ENGINE-39) runs only for sessions whose clientConfig
+   * says so, so every other session starts exactly as before. It needs a plain
+   * browser fetch to the engine; an API gateway may not forward the offer POST.
+   */
+  private sdpOverHttpSkipReason(): string | undefined {
+    if (this.apiGatewayConfig?.enabled) {
+      return 'api_gateway';
+    }
+    if (typeof fetch !== 'function') {
+      return 'no_fetch';
+    }
+    return undefined;
+  }
+
+  /**
+   * Offers over HTTP while the WebSocket opens in parallel. The peer connection
+   * has the session's ICE servers, TURN included, exactly as in the WebSocket
+   * flow, and applying the offer starts gathering at once, so a TURN
+   * allocation runs in parallel with the POST. The offer needs no candidates:
+   * our ICE-lite server learns the client's address from its first
+   * connectivity check. A refused offer goes over the WebSocket unchanged and
+   * the gathered candidates trickle there.
+   */
+  private async connectViaHttpOffer() {
+    // The step that failed, so a failure after the offer exists is not reported as offer creation.
+    let stage:
+      | 'init_peer_connection'
+      | 'create_offer'
+      | 'post_offer'
+      | 'fallback_offer'
+      | 'apply_answer' = 'init_peer_connection';
+    try {
+      await this.initPeerConnection();
+      stage = 'create_offer';
+      const pc = this.peerConnection;
+      if (!pc) {
+        return;
+      }
+      this.connectionMilestones?.record('offer_creation_started');
+      const offer = await pc.createOffer();
+      this.connectionMilestones?.record('offer_creation_completed');
+      await pc.setLocalDescription(offer);
+      this.connectionMilestones?.record('local_description_set');
+      stage = 'post_offer';
+      this.connectionMilestones?.record('http_offer_sent');
+      this.connectionMilestones?.record('offer_sent', {
+        signallingPath: 'http',
+      });
+      const result = await this.engineApiRestClient.sendHttpOffer(
+        this.signallingClient.getSignallingHttpUrl(),
+        offer,
+        this.sessionDataChannelNegotiation?.offerId(),
+      );
+      if (this.iceRestartStopped || pc !== this.peerConnection) {
+        return; // stopped while the offer was in flight
+      }
+      if (!result.accepted) {
+        this.connectionMilestones?.record('http_offer_refused', {
+          reason: result.reason,
+          ...(result.status !== undefined && { status: result.status }),
+        });
+        stage = 'fallback_offer';
+        await this.offerOverWebSocket(pc);
+        return;
+      }
+      this.signallingPath = 'http';
+      this.trickleRelayCandidatesOnly = true;
+      this.connectionMilestones?.record('http_answer_received');
+      this.connectionMilestones?.record('answer_received', {
+        signallingPath: 'http',
+      });
+      stage = 'apply_answer';
+      await this.applyAnswer(result.answer);
+    } catch (err) {
+      console.error(
+        `StreamingClient - connectViaHttpOffer: error (${stage})`,
+        err,
+      );
+      this.connectionMilestones?.record(
+        stage === 'create_offer'
+          ? 'offer_creation_failed'
+          : 'sdp_over_http_failed',
+        { stage, ...getErrorTags(err) },
+      );
+      this.handleWebrtcFailure(err);
+    }
+  }
+
+  // The engine refused the HTTP offer: the same offer goes over the WebSocket,
+  // as if SDP over HTTP had never been tried.
+  private async offerOverWebSocket(pc: RTCPeerConnection) {
+    this.signallingPath = 'ws';
+    this.trickleRelayCandidatesOnly = false;
+    if (!pc.localDescription) {
+      throw new Error(
+        'StreamingClient - offerOverWebSocket: local description is null',
+      );
+    }
+    // Buffered by the signalling client until the socket opens.
+    await this.signallingClient.sendOffer(
+      pc.localDescription,
+      this.sessionDataChannelNegotiation?.offerId(),
+    );
+    this.connectionMilestones?.record('offer_sent', { signallingPath: 'ws' });
+  }
+
   private async onSignallingClientConnected() {
+    if (this.signallingPath !== 'ws') {
+      // SDP over HTTP owns the first offer; the socket is the control channel.
+      return;
+    }
     if (!this.peerConnection) {
       try {
         await this.initPeerConnectionAndSendOffer();
@@ -825,6 +987,16 @@ export class StreamingClient {
    */
   private onIceCandidate(event: RTCPeerConnectionIceEvent) {
     if (event.candidate) {
+      if (this.trickleRelayCandidatesOnly && event.candidate.type !== 'relay') {
+        // The HTTP offer is pending or answered. The engine is ICE-lite and
+        // learns this client's address from its connectivity checks, so only
+        // relay candidates matter: the engine matches them to label TURN
+        // sessions. The signalling client buffers them until the socket opens.
+        // A fallback offer carries the candidates gathered so far in its SDP.
+        // Checked first, so first_local_ice_candidate_sent marks a candidate
+        // that is really sent.
+        return;
+      }
       if (!this.firstLocalIceCandidateSent) {
         this.firstLocalIceCandidateSent = true;
         this.connectionMilestones?.record(
@@ -863,6 +1035,7 @@ export class StreamingClient {
           this.connectionEstablishedMilestoneRecorded = true;
           this.connectionMilestones?.record('client_connection_established', {
             iceConnectionState: state,
+            signallingPath: this.signallingPath,
           });
         }
         if (!this.connectionEstablishedEmitted) {
@@ -1046,6 +1219,8 @@ export class StreamingClient {
    * exhaustion or terminal signalling, falls back to the WebRTC-failure path.
    */
   private async restartIce(): Promise<void> {
+    // A restart offer goes over the WebSocket: its candidates trickle as usual.
+    this.trickleRelayCandidatesOnly = false;
     if (
       !this.peerConnection ||
       this.iceRestartInProgress ||
@@ -1484,9 +1659,23 @@ export class StreamingClient {
     try {
       const audioConstraints = buildInputAudioConstraints(this.audioDeviceId);
 
-      this.inputAudioStream = await navigator.mediaDevices.getUserMedia({
+      const inputAudioStream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
       });
+
+      // Permission can resolve after the session stopped (e.g. the user ended
+      // the call while the prompt was open). Release the stream instead of
+      // keeping a microphone open after shutdown.
+      if (this.iceRestartStopped || !this.peerConnection) {
+        inputAudioStream.getTracks().forEach((track) => track.stop());
+        // Leaving PENDING behind would make a later request return early.
+        this.inputAudioState = {
+          ...this.inputAudioState,
+          permissionState: AudioPermissionState.NOT_REQUESTED,
+        };
+        return;
+      }
+      this.inputAudioStream = inputAudioStream;
 
       this.inputAudioState = {
         ...this.inputAudioState,
@@ -1615,7 +1804,7 @@ export class StreamingClient {
       this.peerConnection.localDescription,
       this.sessionDataChannelNegotiation?.offerId(),
     );
-    this.connectionMilestones?.record('offer_sent');
+    this.connectionMilestones?.record('offer_sent', { signallingPath: 'ws' });
   }
 
   private async shutdown() {

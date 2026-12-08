@@ -8,6 +8,7 @@ import {
   setClientMetricsApiGateway,
   setClientMetricsBaseUrl,
   setClientMetricsDisabled,
+  getMetricsContext,
   setMetricsContext,
 } from './lib/ClientMetrics';
 import { generateCorrelationId } from './lib/correlationId';
@@ -63,6 +64,8 @@ export default class AnamClient {
   private apiClient: CoreApiRestClient;
 
   private _isStreaming = false;
+  // Every stopStreaming() teardown still running, by the client it stops.
+  private readonly pendingStops = new Map<StreamingClient, Promise<void>>();
 
   constructor(
     sessionToken: string | undefined,
@@ -285,6 +288,7 @@ export default class AnamClient {
       maxWsReconnectionAttempts,
       iceServers: defaultIceServers,
       iceTransportPolicy,
+      sdpOverHttp,
     } = clientConfig;
 
     this.sessionId = sessionId;
@@ -325,7 +329,7 @@ export default class AnamClient {
           iceTransportPolicy,
           rtcConfiguration: this.clientOptions?.rtcConfiguration,
           inputAudio: {
-            inputAudioState: this.inputAudioState,
+            inputAudioState: this.inputAudioStateForNewSession(),
             userProvidedMediaStream: this.clientOptions?.disableInputAudio
               ? undefined
               : userProvidedAudioStream,
@@ -333,6 +337,7 @@ export default class AnamClient {
             disableInputAudio: this.clientOptions?.disableInputAudio,
           },
           apiGateway: this.clientOptions?.api?.apiGateway,
+          sdpOverHttp: sdpOverHttp === true,
           metrics: {
             showPeerConnectionStatsReport:
               this.clientOptions?.metrics?.showPeerConnectionStatsReport ??
@@ -468,6 +473,13 @@ export default class AnamClient {
     videoElementId: string,
     userProvidedAudioStream?: MediaStream,
   ): Promise<void> {
+    // Check before starting an attempt, as stream() does. Checking only after
+    // the first await lets a call made while a session is stopping (e.g. from
+    // a CONNECTION_CLOSED listener) pass the check once that session is
+    // cleared, with no streaming client to start.
+    if (this._isStreaming) {
+      throw new Error('Already streaming');
+    }
     const connectionMilestones = this.startConnectionAttempt();
     if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
       console.warn(
@@ -505,13 +517,15 @@ export default class AnamClient {
       });
       throw new Error('Already streaming');
     }
-    this._isStreaming = true;
     if (!this.streamingClient) {
       connectionMilestones.publishFailure({
         failureStage: 'streaming_client_missing',
       });
       throw new Error('Failed to stream: streaming client is not available');
     }
+    // Set only once there is a client to start; otherwise isStreaming() would
+    // stay true with nothing for stopStreaming() to stop.
+    this._isStreaming = true;
 
     try {
       this.streamingClient.setMediaStreamTargetById(videoElementId);
@@ -706,23 +720,92 @@ export default class AnamClient {
     }
   }
 
-  public async stopStreaming(): Promise<void> {
-    if (this.streamingClient) {
+  public stopStreaming(): Promise<void> {
+    const streamingClient = this.streamingClient;
+    if (!streamingClient || this.pendingStops.has(streamingClient)) {
+      // A repeat call, including one from a CONNECTION_CLOSED listener, waits
+      // for every teardown still running instead of emitting again, so a
+      // caller that awaits it knows each microphone and connection is
+      // released.
+      return this.waitForPendingStops();
+    }
+    let settle!: { resolve: () => void; reject: (error: unknown) => void };
+    const stop = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    this.pendingStops.set(streamingClient, stop);
+    // Remove before settling, so code that runs once this stop settles never
+    // waits on it again.
+    const done = () => this.pendingStops.delete(streamingClient);
+    this.teardownStreamingClient(streamingClient).then(
+      () => {
+        done();
+        settle.resolve();
+      },
+      (error: unknown) => {
+        done();
+        settle.reject(error);
+      },
+    );
+    return stop;
+  }
+
+  private waitForPendingStops(): Promise<void> {
+    if (this.pendingStops.size === 0) {
+      return Promise.resolve();
+    }
+    // Wait for all of them to settle, not just until the first one fails,
+    // then reject with the first error. ES2015 only: the build targets
+    // es2015, so Promise.allSettled may be missing at runtime.
+    const settled = Array.from(this.pendingStops.values(), (stop) =>
+      stop.then(
+        () => undefined,
+        (error: unknown) => ({ error }),
+      ),
+    );
+    return Promise.all(settled).then((results) => {
+      const failed = results.find((result) => result !== undefined);
+      if (failed) {
+        throw failed.error;
+      }
+    });
+  }
+
+  private async teardownStreamingClient(
+    streamingClient: StreamingClient,
+  ): Promise<void> {
+    const closingAttemptId = getMetricsContext().attemptCorrelationId;
+    try {
+      this.toolCallManager.clearSessionState();
+      // Close listeners still see the closing session as on the transport
+      // close paths: isStreaming() is true, messages can still be sent, and
+      // stream() reports "Already streaming".
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
         ConnectionClosedCode.NORMAL,
       );
-      this.toolCallManager.clearSessionState();
-      await this.streamingClient.stopConnection();
-      this.streamingClient = null;
+    } finally {
+      // Clear before awaiting so a slow shutdown can't clear the state of a
+      // session started in the meantime.
+      if (this.streamingClient === streamingClient) {
+        this.streamingClient = null;
+      }
       this.sessionId = null;
       this.servedRegion = null;
-      setMetricsContext({
-        attemptCorrelationId: null,
-        sessionId: null,
-        organizationId: this.organizationId,
-      });
       this._isStreaming = false;
+      try {
+        await streamingClient.stopConnection();
+      } finally {
+        // Reset after shutdown so its last metrics (e.g. the final heartbeat)
+        // keep this attempt's tags, and only if no new attempt has started.
+        if (getMetricsContext().attemptCorrelationId === closingAttemptId) {
+          setMetricsContext({
+            attemptCorrelationId: null,
+            sessionId: null,
+            organizationId: this.organizationId,
+          });
+        }
+      }
     }
   }
 
@@ -737,6 +820,18 @@ export default class AnamClient {
 
   public getPersonaConfig(): PersonaConfig | undefined {
     return this.personaConfig;
+  }
+
+  // A PENDING state copied from an earlier session is stale: a new client has
+  // no request in flight, and PENDING would stop it from asking at all.
+  private inputAudioStateForNewSession(): InputAudioState {
+    if (this.inputAudioState.permissionState === AudioPermissionState.PENDING) {
+      this.inputAudioState = {
+        ...this.inputAudioState,
+        permissionState: AudioPermissionState.NOT_REQUESTED,
+      };
+    }
+    return this.inputAudioState;
   }
 
   public getInputAudioState(): InputAudioState {
