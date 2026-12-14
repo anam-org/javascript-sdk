@@ -1,3 +1,6 @@
+/** Known server tool subtypes. Keep arbitrary strings valid for future subtypes. */
+export type ToolSubtype = 'webhook' | 'rag' | 'mcp' | (string & {});
+
 // Event payloads
 export interface ToolCallStartedPayload {
   eventUid: string;
@@ -9,7 +12,7 @@ export interface ToolCallStartedPayload {
    * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
    * an MCP server). New values can be added, so handle ones you don't know.
    */
-  toolSubtype?: string;
+  toolSubtype?: ToolSubtype;
   arguments: Record<string, any>;
   timestamp: string;
   timestampUserAction: string;
@@ -26,7 +29,7 @@ export interface ToolCallCompletedPayload {
    * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
    * an MCP server). New values can be added, so handle ones you don't know.
    */
-  toolSubtype?: string;
+  toolSubtype?: ToolSubtype;
   result: any;
   executionTime: number; // ms
   timestamp: string;
@@ -54,7 +57,7 @@ export interface ToolCallFailedPayload {
    * For server tools: `"webhook"`, `"rag"` (knowledge) or `"mcp"` (a tool on
    * an MCP server). New values can be added, so handle ones you don't know.
    */
-  toolSubtype?: string;
+  toolSubtype?: ToolSubtype;
   errorMessage: string;
   executionTime: number; // ms
   timestamp: string;

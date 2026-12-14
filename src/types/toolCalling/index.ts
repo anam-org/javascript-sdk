@@ -4,4 +4,5 @@ export {
   ToolCallFailedPayload,
   ToolCallResultReceivedPayload,
   ToolCallStartedPayload,
+  ToolSubtype,
 } from './ToolCallPayload';
