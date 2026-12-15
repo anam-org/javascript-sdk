@@ -6,3 +6,4 @@ export type {
   ClientConfigResponse,
 } from './StartSessionResponse';
 export type { StartSessionOptions } from './StartSessionOptions';
+export type { EgressOptions, EgressWhipOptions } from './EgressOptions';

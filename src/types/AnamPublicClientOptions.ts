@@ -1,4 +1,5 @@
 import { ApiOptions } from '../types';
+import { EgressOptions } from './coreApi/EgressOptions';
 import { ConnectionMilestoneMetricsOptions } from './ConnectionMilestoneMetricsOptions';
 import { VoiceDetectionOptions } from './VoiceDetectionOptions';
 
@@ -25,4 +26,13 @@ export interface AnamPublicClientOptions {
    * precedence over `rtcConfiguration.iceServers`.
    */
   rtcConfiguration?: RTCConfiguration;
+  /**
+   * Experimental. Publishes the avatar's audio and video to a WHIP endpoint
+   * instead of this client. Start the session with `connect()`: `stream()`
+   * and `streamToVideoElement()` are not available.
+   *
+   * Only for clients created with an API key. With a session token, set
+   * `sessionOptions.egress` when you create the token, then call `connect()`.
+   */
+  egress?: EgressOptions;
 }

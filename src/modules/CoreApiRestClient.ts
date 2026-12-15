@@ -17,6 +17,7 @@ import {
 } from '../types';
 import { RetryOptions } from '../types/coreApi/ApiOptions';
 import { StartSessionOptions } from '../types/coreApi/StartSessionOptions';
+import { EgressOptions } from '../types/coreApi/EgressOptions';
 
 interface ResolvedRetryOptions {
   maxAttempts: number;
@@ -81,6 +82,7 @@ export class CoreApiRestClient {
   public async startSession(
     personaConfig?: PersonaConfig,
     sessionOptions?: StartSessionOptions,
+    egress?: EgressOptions,
   ): Promise<StartSessionResponse> {
     if (!this.sessionToken) {
       if (!personaConfig) {
@@ -90,7 +92,12 @@ export class CoreApiRestClient {
           400,
         );
       }
-      this.sessionToken = await this.unsafe_getSessionToken(personaConfig);
+      // The API reads egress from the session token, so it goes on the
+      // token request rather than the start-session request.
+      this.sessionToken = await this.unsafe_getSessionToken(
+        personaConfig,
+        egress,
+      );
     }
 
     // Check if brainType is being used and log deprecation warning
@@ -257,6 +264,7 @@ export class CoreApiRestClient {
 
   public async unsafe_getSessionToken(
     personaConfig: PersonaConfig,
+    egress?: EgressOptions,
   ): Promise<string> {
     console.warn(
       'Using an insecure method. This method should not be used in production.',
@@ -272,9 +280,14 @@ export class CoreApiRestClient {
       );
     }
 
-    const body: { clientLabel: string; personaConfig: PersonaConfig } = {
+    const body: {
+      clientLabel: string;
+      personaConfig: PersonaConfig;
+      sessionOptions?: { egress: EgressOptions };
+    } = {
       clientLabel: 'js-sdk-api-key',
       personaConfig,
+      ...(egress ? { sessionOptions: { egress } } : {}),
     };
     try {
       const targetPath = `${this.apiVersion}/auth/session-token`;

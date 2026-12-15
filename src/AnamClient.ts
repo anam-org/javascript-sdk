@@ -15,6 +15,10 @@ import { generateCorrelationId } from './lib/correlationId';
 import { ClientConnectionMilestoneRecorder } from './lib/ConnectionMilestones';
 import { validateApiGatewayConfig } from './lib/validateApiGatewayConfig';
 import {
+  egressRequestOptions,
+  validateEgressOptions,
+} from './lib/egressOptions';
+import {
   CoreApiRestClient,
   InternalEventEmitter,
   MessageHistoryClient,
@@ -41,6 +45,9 @@ import {
 import { AgentAudioInputStream } from './types/AgentAudioInputStream';
 import { TalkMessageStream } from './types/TalkMessageStream';
 import { ToolCallManager } from './modules/ToolCallManager';
+const EGRESS_PLAYBACK_ERROR =
+  'This client sends the avatar media to an egress endpoint, so there is nothing to play. Use connect() instead.';
+
 export default class AnamClient {
   private publicEventEmitter: PublicEventEmitter;
   private internalEventEmitter: InternalEventEmitter;
@@ -154,6 +161,14 @@ export default class AnamClient {
       return 'Only one of sessionToken or apiKey should be used';
     }
 
+    const egressError = validateEgressOptions(
+      options?.egress,
+      sessionToken !== undefined,
+    );
+    if (egressError) {
+      return egressError;
+    }
+
     // Validate gateway configuration
     const apiGatewayError = validateApiGatewayConfig(options?.api?.apiGateway);
     if (apiGatewayError) {
@@ -253,6 +268,7 @@ export default class AnamClient {
   private async startSession(
     userProvidedAudioStream?: MediaStream,
     connectionMilestones?: ClientConnectionMilestoneRecorder,
+    receiveAvatarMedia = true,
   ): Promise<string> {
     const config = this.personaConfig;
     this.validatePersonaConfigOrThrow(config);
@@ -263,7 +279,12 @@ export default class AnamClient {
     connectionMilestones?.record('start_session_request_started');
     let response: StartSessionResponse;
     try {
-      response = await this.apiClient.startSession(config, sessionOptions);
+      const egress = this.clientOptions?.egress;
+      response = await this.apiClient.startSession(
+        config,
+        sessionOptions,
+        egress ? egressRequestOptions(egress) : undefined,
+      );
       connectionMilestones?.record('start_session_request_completed');
     } catch (error) {
       connectionMilestones?.record('start_session_request_failed', {
@@ -338,6 +359,7 @@ export default class AnamClient {
           },
           apiGateway: this.clientOptions?.api?.apiGateway,
           sdpOverHttp: sdpOverHttp === true,
+          receiveAvatarMedia,
           metrics: {
             showPeerConnectionStatsReport:
               this.clientOptions?.metrics?.showPeerConnectionStatsReport ??
@@ -379,9 +401,14 @@ export default class AnamClient {
   private async startSessionIfNeeded(
     userProvidedAudioStream?: MediaStream,
     connectionMilestones?: ClientConnectionMilestoneRecorder,
+    receiveAvatarMedia = true,
   ) {
     if (!this.sessionId || !this.streamingClient) {
-      await this.startSession(userProvidedAudioStream, connectionMilestones);
+      await this.startSession(
+        userProvidedAudioStream,
+        connectionMilestones,
+        receiveAvatarMedia,
+      );
 
       if (!this.sessionId || !this.streamingClient) {
         connectionMilestones?.publishFailure({
@@ -402,6 +429,9 @@ export default class AnamClient {
   public async stream(
     userProvidedAudioStream?: MediaStream,
   ): Promise<MediaStream[]> {
+    if (this.clientOptions?.egress) {
+      throw new Error(EGRESS_PLAYBACK_ERROR);
+    }
     if (this._isStreaming) {
       throw new Error('Already streaming');
     }
@@ -477,6 +507,9 @@ export default class AnamClient {
     // the first await lets a call made while a session is stopping (e.g. from
     // a CONNECTION_CLOSED listener) pass the check once that session is
     // cleared, with no streaming client to start.
+    if (this.clientOptions?.egress) {
+      throw new Error(EGRESS_PLAYBACK_ERROR);
+    }
     if (this._isStreaming) {
       throw new Error('Already streaming');
     }
@@ -537,6 +570,65 @@ export default class AnamClient {
       });
       throw error;
     }
+  }
+
+  /**
+   * Experimental. Starts a session whose avatar audio and video go to an
+   * egress endpoint rather than this client, such as a WHIP target set with
+   * the `egress` option or on the session token. The peer connection receives
+   * no media, so there is nothing to attach to a video element. The client
+   * still sends the microphone (unless input audio is disabled) and carries
+   * talk commands, messages and events.
+   *
+   * Resolves with the session ID once the connection attempt has started.
+   * Listen for `CONNECTION_ESTABLISHED` and `SESSION_READY` as usual.
+   */
+  public async connect(userProvidedAudioStream?: MediaStream): Promise<string> {
+    if (this._isStreaming) {
+      throw new Error('Already streaming');
+    }
+    const connectionMilestones = this.startConnectionAttempt();
+    if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
+      console.warn(
+        'AnamClient: Input audio is disabled. User-provided audio stream will be ignored.',
+      );
+    }
+    try {
+      await this.startSessionIfNeeded(
+        userProvidedAudioStream,
+        connectionMilestones,
+        false,
+      );
+    } catch (error) {
+      connectionMilestones.publishFailure({
+        failureStage: 'start_session',
+        ...getErrorMilestoneTags(error),
+      });
+      throw error;
+    }
+    if (this._isStreaming) {
+      connectionMilestones.publishFailure({
+        failureStage: 'already_streaming',
+      });
+      throw new Error('Already streaming');
+    }
+    if (!this.streamingClient || !this.sessionId) {
+      connectionMilestones.publishFailure({
+        failureStage: 'streaming_client_missing',
+      });
+      throw new Error('Failed to connect: streaming client is not available');
+    }
+    this._isStreaming = true;
+    try {
+      this.streamingClient.startConnection();
+    } catch (error) {
+      connectionMilestones.publishFailure({
+        failureStage: 'start_connection',
+        ...getErrorMilestoneTags(error),
+      });
+      throw error;
+    }
+    return this.sessionId;
   }
 
   /**

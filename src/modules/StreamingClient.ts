@@ -113,6 +113,7 @@ export class StreamingClient {
   };
   private audioDeviceId: string | undefined;
   private disableInputAudio: boolean;
+  private receiveAvatarMedia: boolean;
   private successMetricPoller: ReturnType<typeof setInterval> | null = null;
   private successMetricFired = false;
   private readonly sessionId: string;
@@ -156,6 +157,7 @@ export class StreamingClient {
       this.inputAudioStream = options.inputAudio.userProvidedMediaStream;
     }
     this.disableInputAudio = options.inputAudio.disableInputAudio === true;
+    this.receiveAvatarMedia = options.receiveAvatarMedia !== false;
     // Registered before onSignalMessage, so a stream is already INTERRUPTED when
     // the public TALK_STREAM_INTERRUPTED event fires.
     this.talkStreams = new TalkMessageStreamRegistry(this.internalEventEmitter);
@@ -289,9 +291,11 @@ export class StreamingClient {
     }
 
     this.successMetricFired = true;
-    this.connectionMilestones?.record('first_video_frame', {
-      detectionMethod,
-    });
+    if (this.receiveAvatarMedia) {
+      this.connectionMilestones?.record('first_video_frame', {
+        detectionMethod,
+      });
+    }
     this.connectionMilestones?.recordSessionSuccess({ detectionMethod });
     sendClientMetric(
       ClientMetricMeasurement.CLIENT_METRIC_MEASUREMENT_SESSION_SUCCESS,
@@ -643,15 +647,22 @@ export class StreamingClient {
     // set up data channels
     await this.setupDataChannels();
 
-    // add transceivers
-    this.peerConnection.addTransceiver('video', { direction: 'recvonly' });
+    // add transceivers. Without avatar media the offer has no receive
+    // direction, and no audio section at all when input audio is disabled.
+    if (this.receiveAvatarMedia) {
+      this.peerConnection.addTransceiver('video', { direction: 'recvonly' });
+    }
     if (this.disableInputAudio) {
       this.connectionMilestones?.record('microphone_permission_skipped', {
         reason: 'input_audio_disabled',
       });
-      this.peerConnection.addTransceiver('audio', { direction: 'recvonly' });
+      if (this.receiveAvatarMedia) {
+        this.peerConnection.addTransceiver('audio', { direction: 'recvonly' });
+      }
     } else {
-      this.peerConnection.addTransceiver('audio', { direction: 'sendrecv' });
+      this.peerConnection.addTransceiver('audio', {
+        direction: this.receiveAvatarMedia ? 'sendrecv' : 'sendonly',
+      });
 
       // Handle audio setup after transceivers are configured
       if (this.inputAudioStream) {
@@ -1041,6 +1052,10 @@ export class StreamingClient {
         if (!this.connectionEstablishedEmitted) {
           this.connectionEstablishedEmitted = true;
           this.publicEventEmitter.emit(AnamEvent.CONNECTION_ESTABLISHED);
+          // No video frame will arrive here, so the connection is the success.
+          if (!this.receiveAvatarMedia) {
+            this.recordSessionSuccess('noAvatarMedia');
+          }
         }
         this.startStatsCollection(); // idempotent (guards on statsCollectionInterval)
         break;

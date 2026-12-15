@@ -111,6 +111,50 @@ Regardless of whether you initialise the client using an API key or session toke
 
 [See here](#starting-a-session-in-production-environments) for an example sequence diagram of starting a session in production environments.
 
+## Egress to a WHIP endpoint (experimental)
+
+The avatar's audio and video can go to a WHIP endpoint, such as a media server
+or a streaming platform, instead of the browser. The client then receives no
+media. It still sends the microphone and carries talk commands, messages and
+events.
+
+Start these sessions with `connect()`. `stream()` and `streamToVideoElement()`
+throw on a client configured with egress, because there is nothing to play.
+
+In production, set the egress when your server creates the session token, so
+the WHIP credentials never reach the browser:
+
+```json
+{
+  "personaConfig": { "...": "..." },
+  "sessionOptions": {
+    "egress": {
+      "mode": "whip",
+      "whip": { "url": "https://whip.example.com/offer", "token": "<bearer>" }
+    }
+  }
+}
+```
+
+```typescript
+const anamClient = createClient(sessionToken);
+const sessionId = await anamClient.connect();
+```
+
+For local testing with an API key, pass the egress to the client:
+
+```typescript
+const anamClient = unsafe_createClientWithApiKey(apiKey, personaConfig, {
+  egress: {
+    mode: 'whip',
+    whip: { url: 'https://whip.example.com/offer', token: '<bearer>' },
+  },
+});
+await anamClient.connect();
+```
+
+The WHIP URL must use https. The token is optional.
+
 ## Talk streams
 
 `createTalkMessageStream` sends text straight to TTS for the persona to speak, one chunk at a time. All chunks in the stream share a correlation id, which is what an interruption correlates against.
