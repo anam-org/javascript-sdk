@@ -8,11 +8,11 @@ const { glob } = require('glob');
 
 const DEFAULT_PLACEHOLDER = /0\.0\.0-development/g;
 
+// A RegExp is used as given, flags included, as semantic-release-mirror-version
+// did; only a string gets the `g` flag.
 function toRegExp(placeholderRegExp) {
   if (placeholderRegExp instanceof RegExp) {
-    return placeholderRegExp.global
-      ? placeholderRegExp
-      : new RegExp(placeholderRegExp.source, `${placeholderRegExp.flags}g`);
+    return placeholderRegExp;
   }
   if (typeof placeholderRegExp === 'string') {
     return new RegExp(placeholderRegExp, 'g');
