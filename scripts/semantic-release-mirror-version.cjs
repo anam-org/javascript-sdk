@@ -4,6 +4,7 @@
 // glob 8. It keeps that package's config: `fileGlob`, and `placeholderRegExp`
 // as a RegExp or a string compiled with the `g` flag.
 const { readFile, writeFile } = require('node:fs/promises');
+const path = require('node:path');
 const { glob } = require('glob');
 
 const DEFAULT_PLACEHOLDER = /0\.0\.0-development/g;
@@ -23,22 +24,24 @@ function toRegExp(placeholderRegExp) {
 async function prepare(pluginConfig, context) {
   const { fileGlob } = pluginConfig;
   const { logger, nextRelease } = context;
+  const cwd = context.cwd || process.cwd();
   if (!fileGlob) {
     throw new Error('semantic-release-mirror-version: fileGlob is required');
   }
   const placeholder = toRegExp(pluginConfig.placeholderRegExp);
-  const files = (await glob(fileGlob, { nodir: true })).sort();
+  const files = (await glob(fileGlob, { cwd, nodir: true })).sort();
   logger.log(`Matched fileGlob files: ${files.length}`);
 
   let written = 0;
   for (const filename of files) {
-    const content = await readFile(filename, 'utf8');
+    const filePath = path.resolve(cwd, filename);
+    const content = await readFile(filePath, 'utf8');
     placeholder.lastIndex = 0;
     if (!placeholder.test(content)) continue;
     placeholder.lastIndex = 0;
     await writeFile(
-      filename,
-      content.replace(placeholder, nextRelease.version),
+      filePath,
+      content.replace(placeholder, () => nextRelease.version),
       'utf8',
     );
     written += 1;
