@@ -21,5 +21,11 @@ module.exports = {
     '@typescript-eslint/explicit-function-return-type': 'off',
     '@typescript-eslint/explicit-module-boundary-types': 'off',
     '@typescript-eslint/no-explicit-any': 'off',
+    // Keep typescript-eslint 7's defaults for these two rules, which 8 tightened.
+    '@typescript-eslint/no-unused-vars': ['error', { caughtErrors: 'none' }],
+    '@typescript-eslint/no-empty-object-type': [
+      'error',
+      { allowInterfaces: 'with-single-extends' },
+    ],
   },
 };
