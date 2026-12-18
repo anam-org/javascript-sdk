@@ -153,7 +153,23 @@ const anamClient = unsafe_createClientWithApiKey(apiKey, personaConfig, {
 await anamClient.connect();
 ```
 
-The WHIP URL must use https. The token is optional.
+The avatar is published as H.264 video and Opus audio. The WHIP URL must use
+https and resolve to a public address. The token is optional. When you set it,
+Anam sends it to the endpoint as a bearer token.
+
+The client emits `SESSION_READY` after the endpoint has accepted the stream. If
+Anam cannot reach the endpoint, or the endpoint rejects the token, the session
+ends: the client emits `CONNECTION_CLOSED` with
+`ConnectionClosedCode.SERVER_CLOSED_CONNECTION` and a text that gives the cause.
+If the stream drops during the session, Anam reconnects to the endpoint. The
+client emits `SERVER_WARNING` when the published video is interrupted, and
+again when it is restored. If Anam cannot restore the stream, the session ends
+with `CONNECTION_CLOSED`.
+
+WHIP egress cannot be combined with the LiveKit Agents or Pipecat integrations. Those
+integrations deliver the avatar back to the agent's own room or pipeline. You can still
+publish to a LiveKit room from a regular session: use a LiveKit WHIP ingress as the
+endpoint.
 
 ## Talk streams
 
