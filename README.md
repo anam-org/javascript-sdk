@@ -289,3 +289,7 @@ function onTtsCue(tag: DirectorNoteCueTag, atSeconds: number) {
 ```
 
 Register the listener before starting the stream so it cannot miss the event. Sending before `DATA_CHANNEL_OPEN` throws instead of silently dropping the cue. Omitting timing applies the cue immediately. `inSeconds` is a delay from now during an active response, while `atSeconds` is an absolute offset from the start of persona speech and is preferred when aligning cues to generated audio; provide at most one. Runtime cue tags also include cue-only styles such as `laughter`, `curious`, `concerned`, and `surprised` that are not available as session-start `presetStyle` values.
+
+## License
+
+This SDK is released under the [MIT License](LICENSE).
