@@ -369,7 +369,10 @@ async function testNewSessionNeverInheritsPendingPermission() {
 
 // ---- StreamingClient microphone cleanup ----
 
-function createStreamingClient({ connectionState = 'connected' } = {}) {
+function createStreamingClient({
+  connectionState = 'connected',
+  userProvidedMediaStream,
+} = {}) {
   const publicEventEmitter = new PublicEventEmitter();
   const events = [];
   for (const event of [
@@ -388,6 +391,7 @@ function createStreamingClient({ connectionState = 'connected' } = {}) {
           isMuted: false,
           permissionState: AudioPermissionState.NOT_REQUESTED,
         },
+        userProvidedMediaStream,
       },
       signalling: { url: { baseUrl: 'engine.test' } },
       engine: { baseUrl: 'https://engine.test' },
@@ -505,6 +509,119 @@ async function testLateDeviceSwitchIsReleased() {
   assert.deepEqual(events, []);
 }
 
+// ---- Audio streams the caller provides ----
+
+function callerStream() {
+  const track = {
+    kind: 'audio',
+    stopped: 0,
+    enabledWrites: 0,
+    stop() {
+      track.stopped += 1;
+    },
+    get enabled() {
+      return true;
+    },
+    set enabled(_value) {
+      track.enabledWrites += 1;
+    },
+    getSettings: () => ({}),
+  };
+  return { track, getTracks: () => [track], getAudioTracks: () => [track] };
+}
+
+// A client on a caller's stream, with the audio sender a transceiver creates.
+async function createClientWithCallerStream({ isMuted = false } = {}) {
+  const { client, added } = createStreamingClient();
+  const stream = callerStream();
+  const sender = {
+    track: null,
+    dtmf: {},
+    sent: [],
+    async replaceTrack(track) {
+      sender.track = track;
+      sender.sent.push(track);
+    },
+  };
+  client.peerConnection.getSenders = () => [sender];
+  client.inputAudioStream = stream;
+  client.inputAudioIsCallers = true;
+  client.inputAudioState = { ...client.inputAudioState, isMuted };
+  await client.setupAudioTrack('user_provided');
+  return { client, stream, sender, added };
+}
+
+function assertUntouched({ track }) {
+  assert.equal(track.stopped, 0, "the caller's track must not be stopped");
+  assert.equal(track.enabledWrites, 0, "the caller's enabled must not change");
+}
+
+async function testConstructorMarksACallersStream() {
+  const stream = callerStream();
+  const { client } = createStreamingClient({
+    userProvidedMediaStream: stream,
+  });
+  assert.equal(client.getInputAudioStream(), stream);
+  await client.stopConnection();
+  assertUntouched(stream);
+}
+
+async function testStopLeavesACallersTrackRunning() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+  assert.equal(sender.track, stream.track);
+  await client.stopConnection();
+  assertUntouched(stream);
+  assert.equal(client.getInputAudioStream(), null);
+}
+
+async function testMuteDetachesACallersTrack() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+
+  assert.equal(client.muteInputAudio().isMuted, true);
+  assert.equal(sender.track, null, 'nothing may be sent while muted');
+  assert.equal(client.unmuteInputAudio().isMuted, false);
+  assert.equal(sender.track, stream.track);
+  assertUntouched(stream);
+}
+
+async function testSessionThatStartsMutedNeverSendsACallersTrack() {
+  const { client, stream, sender } = await createClientWithCallerStream({
+    isMuted: true,
+  });
+  assert.deepEqual(sender.sent, [null]);
+  client.unmuteInputAudio();
+  assert.equal(sender.track, stream.track);
+  assertUntouched(stream);
+}
+
+async function testDeviceChangeLeavesACallersTrackRunning() {
+  for (const isMuted of [false, true]) {
+    const { client, stream, sender, added } =
+      await createClientWithCallerStream();
+    if (isMuted) client.muteInputAudio();
+    // The sender must be found even where `dtmf` is not supported.
+    sender.dtmf = null;
+    const mic = stubMicrophone();
+    const switching = client.changeAudioInputDevice('microphone-2');
+    mic.grant();
+    await switching;
+
+    const [own] = mic.streams;
+    assertUntouched(stream);
+    assert.equal(sender.track, own.track, 'the same sender must be reused');
+    assert.deepEqual(added, []);
+    // From here on the SDK owns the microphone, as before.
+    assert.equal(own.track.enabled, !isMuted);
+    client.unmuteInputAudio();
+    assert.equal(own.track.enabled, true);
+    client.muteInputAudio();
+    assert.equal(own.track.enabled, false);
+    await client.stopConnection();
+    assert.equal(own.track.stopped, 1);
+    assertUntouched(stream);
+  }
+}
+
 async function main() {
   setClientMetricsDisabled(true);
   await testCloseListenerThatStopsAgainDoesNotRecurse();
@@ -525,6 +642,11 @@ async function main() {
   await testLatePermissionGrantIsReleased();
   await testPermissionGrantDuringCallIsAttached();
   await testLateDeviceSwitchIsReleased();
+  await testConstructorMarksACallersStream();
+  await testStopLeavesACallersTrackRunning();
+  await testMuteDetachesACallersTrack();
+  await testSessionThatStartsMutedNeverSendsACallersTrack();
+  await testDeviceChangeLeavesACallersTrackRunning();
   await flushPromises();
   console.log('session teardown harness passed');
 }

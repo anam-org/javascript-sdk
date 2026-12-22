@@ -101,6 +101,10 @@ export class StreamingClient {
   // drops them. null = not buffering (normal path).
   private iceRestartCandidateBuffer: RTCIceCandidate[] | null = null;
   private inputAudioStream: MediaStream | null = null;
+  // True while inputAudioStream is one the caller passed in. The caller may use
+  // its tracks elsewhere, so the SDK never stops them or changes `enabled`.
+  private inputAudioIsCallers = false;
+  private inputAudioSender: RTCRtpSender | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private sessionDataChannelNegotiation: SessionDataChannelNegotiation | null =
     null;
@@ -154,6 +158,7 @@ export class StreamingClient {
     this.inputAudioState = inputAudio.inputAudioState;
     if (options.inputAudio.userProvidedMediaStream) {
       this.inputAudioStream = options.inputAudio.userProvidedMediaStream;
+      this.inputAudioIsCallers = true;
     }
     this.disableInputAudio = options.inputAudio.disableInputAudio === true;
     // Registered before onSignalMessage, so a stream is already INTERRUPTED when
@@ -222,24 +227,40 @@ export class StreamingClient {
   ) {
     // changed microphone mute state
     if (oldState.isMuted !== newState.isMuted) {
-      if (newState.isMuted) {
-        this.muteAllAudioTracks();
-      } else {
-        this.unmuteAllAudioTracks();
-      }
+      this.applyInputAudioMute();
     }
   }
 
-  private muteAllAudioTracks() {
+  private applyInputAudioMute() {
+    const { isMuted } = this.inputAudioState;
+    if (this.inputAudioIsCallers) {
+      // Detach the caller's track from the connection instead of disabling it.
+      this.inputAudioSender
+        ?.replaceTrack(this.inputAudioTrackToSend())
+        .catch((error) => {
+          console.error(
+            `StreamingClient - failed to ${isMuted ? 'mute' : 'unmute'} input audio:`,
+            error,
+          );
+        });
+      return;
+    }
     this.inputAudioStream?.getAudioTracks().forEach((track) => {
-      track.enabled = false;
+      track.enabled = !isMuted;
     });
   }
 
-  private unmuteAllAudioTracks() {
-    this.inputAudioStream?.getAudioTracks().forEach((track) => {
-      track.enabled = true;
-    });
+  private inputAudioTrackToSend(): MediaStreamTrack | null {
+    if (this.inputAudioIsCallers && this.inputAudioState.isMuted) {
+      return null;
+    }
+    return this.inputAudioStream?.getAudioTracks()[0] ?? null;
+  }
+
+  private stopOwnInputAudio() {
+    if (!this.inputAudioIsCallers) {
+      this.inputAudioStream?.getTracks().forEach((track) => track.stop());
+    }
   }
 
   private startStatsCollection() {
@@ -424,12 +445,8 @@ export class StreamingClient {
     const wasMuted = this.inputAudioState.isMuted;
 
     try {
-      // Stop the current audio stream tracks
-      if (this.inputAudioStream) {
-        this.inputAudioStream.getAudioTracks().forEach((track) => {
-          track.stop();
-        });
-      }
+      // Release the current microphone, unless the caller provided it
+      this.stopOwnInputAudio();
 
       // Request new audio stream with the new device ID
       const audioConstraints = buildInputAudioConstraints(normalizedDeviceId);
@@ -445,6 +462,7 @@ export class StreamingClient {
         throw new Error('the session stopped while the device was opening');
       }
       this.inputAudioStream = inputAudioStream;
+      this.inputAudioIsCallers = false;
 
       // Update the stored device ID
       this.audioDeviceId = normalizedDeviceId;
@@ -454,7 +472,7 @@ export class StreamingClient {
 
       // Restore the mute state
       if (wasMuted) {
-        this.muteAllAudioTracks();
+        this.applyInputAudioMute();
       }
 
       // Emit event to notify that the device has changed
@@ -1723,8 +1741,8 @@ export class StreamingClient {
     }
 
     // mute the audio tracks if the user has muted the microphone
-    if (this.inputAudioState.isMuted) {
-      this.muteAllAudioTracks();
+    if (this.inputAudioState.isMuted && !this.inputAudioIsCallers) {
+      this.applyInputAudioMute();
     }
 
     const audioTrack = this.inputAudioStream.getAudioTracks()[0];
@@ -1733,22 +1751,25 @@ export class StreamingClient {
     const existingSenders = this.peerConnection.getSenders();
     const audioSender = existingSenders.find(
       (sender) =>
+        sender === this.inputAudioSender ||
         sender.track?.kind === 'audio' ||
         (sender.track === null && sender.dtmf !== null), // audio sender without track
     );
 
     if (audioSender) {
+      // Kept, since muting a caller's track leaves the sender without one.
+      this.inputAudioSender = audioSender;
       // Replace existing track (or null track) with our audio track
       try {
-        await audioSender.replaceTrack(audioTrack);
+        await audioSender.replaceTrack(this.inputAudioTrackToSend());
       } catch (error) {
         console.error('Failed to replace audio track:', error);
         // Fallback: add track normally
-        this.peerConnection.addTrack(audioTrack, this.inputAudioStream);
+        this.addInputAudioTrack(audioTrack);
       }
     } else {
       // No audio sender found, add track normally
-      this.peerConnection.addTrack(audioTrack, this.inputAudioStream);
+      this.addInputAudioTrack(audioTrack);
     }
 
     reportInputAudioSettings(audioTrack, capturePath);
@@ -1761,6 +1782,19 @@ export class StreamingClient {
       AnamEvent.INPUT_AUDIO_STREAM_STARTED,
       this.inputAudioStream,
     );
+  }
+
+  private addInputAudioTrack(track: MediaStreamTrack) {
+    if (!this.peerConnection || !this.inputAudioStream) {
+      return;
+    }
+    this.inputAudioSender = this.peerConnection.addTrack(
+      track,
+      this.inputAudioStream,
+    );
+    if (this.inputAudioState.isMuted) {
+      this.applyInputAudioMute();
+    }
   }
 
   private async initPeerConnectionAndSendOffer() {
@@ -1859,14 +1893,11 @@ export class StreamingClient {
     }
     this.successMetricFired = false;
 
-    // stop the input audio stream
+    // stop the input audio stream, unless the caller provided it
     try {
-      if (this.inputAudioStream) {
-        this.inputAudioStream.getTracks().forEach((track) => {
-          track.stop();
-        });
-      }
+      this.stopOwnInputAudio();
       this.inputAudioStream = null;
+      this.inputAudioSender = null;
     } catch (error) {
       console.error(
         'StreamingClient - shutdown: error stopping input audio stream',
