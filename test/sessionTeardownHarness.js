@@ -16,6 +16,7 @@ const {
   AnamEvent,
   AudioPermissionState,
   ConnectionClosedCode,
+  InternalEvent,
 } = require('../dist/main/types');
 
 globalThis.WebSocket ??= { OPEN: 1 };
@@ -369,7 +370,11 @@ async function testNewSessionNeverInheritsPendingPermission() {
 
 // ---- StreamingClient microphone cleanup ----
 
-function createStreamingClient({ connectionState = 'connected' } = {}) {
+function createStreamingClient({
+  connectionState = 'connected',
+  internalEventEmitter = new InternalEventEmitter(),
+  toolCalls = [],
+} = {}) {
   const publicEventEmitter = new PublicEventEmitter();
   const events = [];
   for (const event of [
@@ -394,9 +399,9 @@ function createStreamingClient({ connectionState = 'connected' } = {}) {
       iceServers: [],
     },
     publicEventEmitter,
-    new InternalEventEmitter(),
+    internalEventEmitter,
     {
-      processToolCallStartedEvent() {},
+      processToolCallStartedEvent: (event) => toolCalls.push(event),
       processToolCallCompletedEvent() {},
       processToolCallFailedEvent() {},
     },
@@ -505,6 +510,42 @@ async function testLateDeviceSwitchIsReleased() {
   assert.deepEqual(events, []);
 }
 
+// One AnamClient runs its sessions one after another on the same emitter.
+async function testStoppedSessionIgnoresTheNextSession() {
+  const internalEventEmitter = new InternalEventEmitter();
+  const toolCalls = [];
+  const options = { internalEventEmitter, toolCalls };
+  const opened = [];
+  const start = () => {
+    const { client } = createStreamingClient(options);
+    client.peerConnection = null;
+    client.initPeerConnectionAndSendOffer = async () => opened.push(client);
+    return client;
+  };
+
+  const first = start();
+  await first.stopConnection();
+  const second = start();
+  await second.stopConnection();
+  const third = start();
+  internalEventEmitter.emit(InternalEvent.WEB_SOCKET_OPEN);
+  internalEventEmitter.emit(
+    InternalEvent.WEBRTC_TOOL_CALL_STARTED_EVENT_RECEIVED,
+    { tool_call_id: 'call-1' },
+  );
+  await flushPromises();
+
+  assert.equal(opened.length, 1, 'only the running session may connect');
+  assert.equal(opened[0], third);
+  assert.equal(toolCalls.length, 1, 'a tool call must be handled once');
+
+  await third.stopConnection();
+  const left = Object.entries(internalEventEmitter.listeners)
+    .filter(([, listeners]) => listeners.size > 0)
+    .map(([event]) => event);
+  assert.deepEqual(left, [], 'a stopped session must leave no listeners');
+}
+
 async function main() {
   setClientMetricsDisabled(true);
   await testCloseListenerThatStopsAgainDoesNotRecurse();
@@ -525,6 +566,7 @@ async function main() {
   await testLatePermissionGrantIsReleased();
   await testPermissionGrantDuringCallIsAttached();
   await testLateDeviceSwitchIsReleased();
+  await testStoppedSessionIgnoresTheNextSession();
   await flushPromises();
   console.log('session teardown harness passed');
 }
