@@ -202,6 +202,7 @@ export class StreamingClient {
       this.internalEventEmitter,
       this.apiGatewayConfig,
       this.connectionMilestones,
+      () => this.onSignallingClosedPermanently(),
     );
     // initialize engine API client
     this.engineApiRestClient = new EngineApiRestClient(
@@ -1387,6 +1388,18 @@ export class StreamingClient {
         'The connection to our servers was lost. Please try again.',
       );
     }
+  }
+
+  // The signalling client gave up and has emitted CONNECTION_CLOSED, so release
+  // the microphone and the peer connection, as on the other close paths.
+  private onSignallingClosedPermanently() {
+    this.connectionClosedEmitted = true;
+    if (this.iceRestartStopped) {
+      return; // a CONNECTION_CLOSED listener already stopped the session
+    }
+    // Before shutdown, which ends the restart episode without reporting it.
+    this.sendIceRestartMetric('aborted');
+    void this.shutdown();
   }
 
   private handleWebrtcFailure(err: any) {
