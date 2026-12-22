@@ -41,6 +41,11 @@ import {
 import { AgentAudioInputStream } from './types/AgentAudioInputStream';
 import { TalkMessageStream } from './types/TalkMessageStream';
 import { ToolCallManager } from './modules/ToolCallManager';
+
+// How long streamToVideoElement() waits for its element to be in the page.
+const VIDEO_ELEMENT_TIMEOUT_MS = 5000;
+const VIDEO_ELEMENT_POLL_MS = 50;
+
 export default class AnamClient {
   private publicEventEmitter: PublicEventEmitter;
   private internalEventEmitter: InternalEventEmitter;
@@ -425,34 +430,115 @@ export default class AnamClient {
     }
 
     this._isStreaming = true;
-    return new Promise<MediaStream[]>((resolve) => {
-      // set stream callbacks to capture the stream
+    const streamingClient = this.streamingClient;
+    try {
+      return await this.startAndWaitForStreams(streamingClient);
+    } catch (error) {
+      await this.discardFailedStart(streamingClient);
+      throw error;
+    }
+  }
+
+  // Resolves with the persona's video and audio streams, or rejects if the
+  // connection closes before both have arrived.
+  private startAndWaitForStreams(
+    streamingClient: StreamingClient | null,
+  ): Promise<MediaStream[]> {
+    return new Promise<MediaStream[]>((resolve, reject) => {
       const streams: MediaStream[] = [];
       let videoReceived = false;
       let audioReceived = false;
+      const onVideo = (videoStream: MediaStream) => {
+        streams.push(videoStream);
+        videoReceived = true;
+        resolveOnceComplete();
+      };
+      const onAudio = (audioStream: MediaStream) => {
+        streams.push(audioStream);
+        audioReceived = true;
+        resolveOnceComplete();
+      };
+      const onClosed = (reason: ConnectionClosedCode, details?: string) => {
+        removeListeners();
+        reject(
+          new Error(
+            `Connection closed before streaming started: ${reason}${
+              details ? ` (${details})` : ''
+            }`,
+          ),
+        );
+      };
+      const removeListeners = () => {
+        this.publicEventEmitter.removeListener(
+          AnamEvent.VIDEO_STREAM_STARTED,
+          onVideo,
+        );
+        this.publicEventEmitter.removeListener(
+          AnamEvent.AUDIO_STREAM_STARTED,
+          onAudio,
+        );
+        this.publicEventEmitter.removeListener(
+          AnamEvent.CONNECTION_CLOSED,
+          onClosed,
+        );
+      };
+      const resolveOnceComplete = () => {
+        if (videoReceived && audioReceived) {
+          removeListeners();
+          resolve(streams);
+        }
+      };
       this.publicEventEmitter.addListener(
         AnamEvent.VIDEO_STREAM_STARTED,
-        (videoStream: MediaStream) => {
-          streams.push(videoStream);
-          videoReceived = true;
-          if (audioReceived) {
-            resolve(streams);
-          }
-        },
+        onVideo,
       );
       this.publicEventEmitter.addListener(
         AnamEvent.AUDIO_STREAM_STARTED,
-        (audioStream: MediaStream) => {
-          streams.push(audioStream);
-          audioReceived = true;
-          if (videoReceived) {
-            resolve(streams);
-          }
-        },
+        onAudio,
+      );
+      this.publicEventEmitter.addListener(
+        AnamEvent.CONNECTION_CLOSED,
+        onClosed,
       );
       // start streaming
-      this.streamingClient?.startConnection();
+      streamingClient?.startConnection();
     });
+  }
+
+  // Forget a session whose start failed, so the next call starts a new one
+  // instead of reporting "Already streaming".
+  private async discardFailedStart(
+    streamingClient: StreamingClient | null,
+  ): Promise<void> {
+    if (!streamingClient || this.streamingClient !== streamingClient) {
+      return; // already stopped, or replaced by a newer session
+    }
+    this.toolCallManager.clearSessionState();
+    this.streamingClient = null;
+    this.sessionId = null;
+    this.servedRegion = null;
+    this._isStreaming = false;
+    try {
+      await streamingClient.stopConnection();
+    } catch (error) {
+      console.error('AnamClient: error stopping a failed start', error);
+    }
+  }
+
+  // Runs before the session starts, so a missing element doesn't use one up.
+  // The wait is for apps that render the element around the time they
+  // call streamToVideoElement(): it only had to exist once the session had
+  // started.
+  private async waitForVideoElement(videoElementId: string): Promise<void> {
+    const deadline = Date.now() + VIDEO_ELEMENT_TIMEOUT_MS;
+    while (!document.getElementById(videoElementId)) {
+      if (Date.now() >= deadline) {
+        throw new Error(`Video element with id ${videoElementId} not found`);
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, VIDEO_ELEMENT_POLL_MS),
+      );
+    }
   }
 
   /**
@@ -479,6 +565,12 @@ export default class AnamClient {
     // cleared, with no streaming client to start.
     if (this._isStreaming) {
       throw new Error('Already streaming');
+    }
+    if (videoElementId && !document.getElementById(videoElementId)) {
+      await this.waitForVideoElement(videoElementId);
+      if (this._isStreaming) {
+        throw new Error('Already streaming');
+      }
     }
     const connectionMilestones = this.startConnectionAttempt();
     if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
@@ -526,15 +618,17 @@ export default class AnamClient {
     // Set only once there is a client to start; otherwise isStreaming() would
     // stay true with nothing for stopStreaming() to stop.
     this._isStreaming = true;
+    const streamingClient = this.streamingClient;
 
     try {
-      this.streamingClient.setMediaStreamTargetById(videoElementId);
-      this.streamingClient.startConnection();
+      streamingClient.setMediaStreamTargetById(videoElementId);
+      streamingClient.startConnection();
     } catch (error) {
       connectionMilestones.publishFailure({
         failureStage: 'start_connection',
         ...getErrorMilestoneTags(error),
       });
+      await this.discardFailedStart(streamingClient);
       throw error;
     }
   }
