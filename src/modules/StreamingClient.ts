@@ -102,9 +102,10 @@ export class StreamingClient {
   private iceRestartCandidateBuffer: RTCIceCandidate[] | null = null;
   private inputAudioStream: MediaStream | null = null;
   // True while inputAudioStream is one the caller passed in. The caller may use
-  // its tracks elsewhere, so the SDK never stops them or changes `enabled`.
+  // its tracks elsewhere, so the SDK never stops them.
   private inputAudioIsCallers = false;
-  private inputAudioSender: RTCRtpSender | null = null;
+  // What `enabled` was on each of the caller's tracks before the SDK muted it.
+  private readonly callerTracksMuted = new Map<MediaStreamTrack, boolean>();
   private dataChannel: RTCDataChannel | null = null;
   private sessionDataChannelNegotiation: SessionDataChannelNegotiation | null =
     null;
@@ -231,30 +232,34 @@ export class StreamingClient {
     }
   }
 
+  // Disables the tracks rather than detaching them: a disabled track still
+  // sends silence. Without any audio the engine can't tell that the user stopped
+  // talking, and it ends an ElevenLabs agent session that never received any.
   private applyInputAudioMute() {
     const { isMuted } = this.inputAudioState;
-    if (this.inputAudioIsCallers) {
-      // Detach the caller's track from the connection instead of disabling it.
-      this.inputAudioSender
-        ?.replaceTrack(this.inputAudioTrackToSend())
-        .catch((error) => {
-          console.error(
-            `StreamingClient - failed to ${isMuted ? 'mute' : 'unmute'} input audio:`,
-            error,
-          );
-        });
-      return;
-    }
     this.inputAudioStream?.getAudioTracks().forEach((track) => {
+      if (this.inputAudioIsCallers) {
+        if (!isMuted) {
+          this.callerTracksMuted.delete(track);
+        } else if (!this.callerTracksMuted.has(track)) {
+          this.callerTracksMuted.set(track, track.enabled);
+        }
+      }
       track.enabled = !isMuted;
     });
   }
 
-  private inputAudioTrackToSend(): MediaStreamTrack | null {
-    if (this.inputAudioIsCallers && this.inputAudioState.isMuted) {
-      return null;
-    }
-    return this.inputAudioStream?.getAudioTracks()[0] ?? null;
+  // Undoes a mute on the caller's tracks, except one that is still attached to
+  // the connection: enabling that would send the user's voice while muted.
+  private restoreCallerTracks() {
+    const senders = this.peerConnection?.getSenders() ?? [];
+    this.callerTracksMuted.forEach((enabled, track) => {
+      if (senders.some((sender) => sender.track === track)) {
+        return;
+      }
+      track.enabled = enabled;
+      this.callerTracksMuted.delete(track);
+    });
   }
 
   private stopOwnInputAudio() {
@@ -469,6 +474,7 @@ export class StreamingClient {
 
       // Replace the audio track in the peer connection
       await this.setupAudioTrack('device_change');
+      this.restoreCallerTracks();
 
       // Restore the mute state
       if (wasMuted) {
@@ -1741,7 +1747,7 @@ export class StreamingClient {
     }
 
     // mute the audio tracks if the user has muted the microphone
-    if (this.inputAudioState.isMuted && !this.inputAudioIsCallers) {
+    if (this.inputAudioState.isMuted) {
       this.applyInputAudioMute();
     }
 
@@ -1751,25 +1757,22 @@ export class StreamingClient {
     const existingSenders = this.peerConnection.getSenders();
     const audioSender = existingSenders.find(
       (sender) =>
-        sender === this.inputAudioSender ||
         sender.track?.kind === 'audio' ||
         (sender.track === null && sender.dtmf !== null), // audio sender without track
     );
 
     if (audioSender) {
-      // Kept, since muting a caller's track leaves the sender without one.
-      this.inputAudioSender = audioSender;
       // Replace existing track (or null track) with our audio track
       try {
-        await audioSender.replaceTrack(this.inputAudioTrackToSend());
+        await audioSender.replaceTrack(audioTrack);
       } catch (error) {
         console.error('Failed to replace audio track:', error);
         // Fallback: add track normally
-        this.addInputAudioTrack(audioTrack);
+        this.peerConnection.addTrack(audioTrack, this.inputAudioStream);
       }
     } else {
       // No audio sender found, add track normally
-      this.addInputAudioTrack(audioTrack);
+      this.peerConnection.addTrack(audioTrack, this.inputAudioStream);
     }
 
     reportInputAudioSettings(audioTrack, capturePath);
@@ -1782,19 +1785,6 @@ export class StreamingClient {
       AnamEvent.INPUT_AUDIO_STREAM_STARTED,
       this.inputAudioStream,
     );
-  }
-
-  private addInputAudioTrack(track: MediaStreamTrack) {
-    if (!this.peerConnection || !this.inputAudioStream) {
-      return;
-    }
-    this.inputAudioSender = this.peerConnection.addTrack(
-      track,
-      this.inputAudioStream,
-    );
-    if (this.inputAudioState.isMuted) {
-      this.applyInputAudioMute();
-    }
   }
 
   private async initPeerConnectionAndSendOffer() {
@@ -1897,7 +1887,6 @@ export class StreamingClient {
     try {
       this.stopOwnInputAudio();
       this.inputAudioStream = null;
-      this.inputAudioSender = null;
     } catch (error) {
       console.error(
         'StreamingClient - shutdown: error stopping input audio stream',
@@ -1916,6 +1905,7 @@ export class StreamingClient {
         error,
       );
     }
+    this.restoreCallerTracks();
   }
 }
 

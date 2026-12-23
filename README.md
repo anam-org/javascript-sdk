@@ -80,7 +80,9 @@ const microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
 await anamClient.streamToVideoElement('video-element-id', microphone);
 ```
 
-Its tracks stay yours, so you can share them with, for example, a `MediaRecorder`. The SDK never stops them or changes `enabled`: `stopStreaming()` and `changeAudioInputDevice()` leave them running, and `muteInputAudio()` only stops sending them to Anam. Stop them yourself when you no longer need the microphone, or the browser keeps showing it as in use:
+Its tracks stay yours, so you can share them with, for example, a `MediaRecorder`. The SDK never stops them: `stopStreaming()` and `changeAudioInputDevice()` leave them running. Stop them yourself when you no longer need the microphone, or the browser keeps showing it as in use.
+
+`muteInputAudio()` sets `enabled` to `false` on your track, so everything else that uses the track gets silence too. The SDK sets `enabled` back to what it was when the session ends or the input device changes.
 
 ```typescript
 await anamClient.stopStreaming();
