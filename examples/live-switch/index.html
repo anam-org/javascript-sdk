@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Live switch</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --line: light-dark(#d6d9de, #34383f);
+        --soft: light-dark(#f3f4f6, #1d2025);
+        --muted: light-dark(#59606b, #a2a9b4);
+        --accent: light-dark(#1749c9, #8fb0ff);
+        --bad: light-dark(#b3261e, #ffa49c);
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: light-dark(#fff, #14161a); color: light-dark(#16181d, #eceef2); }
+      main { max-width: 1120px; margin: 0 auto; padding: 24px 16px 48px; display: grid; gap: 24px; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); }
+      h1 { font-size: 22px; margin: 0; grid-column: 1 / -1; }
+      h2 { font-size: 15px; margin: 0 0 8px; }
+      video { width: 100%; aspect-ratio: 3 / 2; background: #000; border-radius: 8px; display: block; object-fit: contain; }
+      button, input, select { font: inherit; }
+      button { min-height: 40px; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; cursor: pointer; }
+      button:hover:not(:disabled) { border-color: currentColor; }
+      button:disabled { opacity: 0.5; cursor: default; }
+      button[aria-pressed='true'] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+      section { min-width: 0; }
+      section + section, .panel + .panel { margin-top: 24px; }
+      .status { color: var(--muted); min-height: 1.5em; margin: 12px 0 0; overflow-wrap: anywhere; }
+      .status[data-bad='true'] { color: var(--bad); }
+      label { display: block; }
+      input[type='range'] { width: 100%; }
+      .scroll { overflow-x: auto; }
+      table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+      th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { font-weight: 600; }
+      ul { margin: 0; padding: 0; list-style: none; }
+      li { padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+      .empty { color: var(--muted); margin: 0; }
+      .wide { grid-column: 1 / -1; }
+      @media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr); } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Live switch</h1>
+
+      <section aria-label="Call">
+        <video id="video" autoplay playsinline></video>
+        <div class="row">
+          <button id="start">Start call</button>
+          <button id="stop" disabled>End call</button>
+          <span id="session" class="empty"></span>
+        </div>
+        <p id="status" class="status" role="status">Ready.</p>
+        <div id="audio" class="panel" hidden>
+          <label for="file">Speech to play (audio passthrough)</label>
+          <div class="row">
+            <input id="file" type="file" accept="audio/*" />
+            <button id="play" disabled>Play once</button>
+            <button id="loop" disabled aria-pressed="false">Repeat</button>
+          </div>
+        </div>
+      </section>
+
+      <section aria-label="Switches">
+        <div class="panel"><h2>Role</h2><div id="roles" class="row"></div></div>
+        <div class="panel"><h2>Face only</h2><div id="avatars" class="row"></div></div>
+        <div class="panel"><h2>Voice only</h2><div id="voices" class="row"></div></div>
+        <div class="panel">
+          <label for="transition">Dissolve: <output id="transitionValue">300 ms</output></label>
+          <input id="transition" type="range" min="0" max="2000" step="100" value="300" />
+        </div>
+        <div class="panel">
+          <h2>Repeated switches</h2>
+          <div class="row">
+            <label>Switch <select id="soakKind"><option value="avatarId">faces</option><option value="role">roles</option></select></label>
+            <label><input id="soakCount" type="number" min="1" max="500" value="25" style="width: 5em" /> times,</label>
+            <label>every <input id="soakGap" type="number" min="0.1" max="600" step="0.1" value="10" style="width: 5em" /> s</label>
+            <button id="soak" disabled>Run</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="wide" aria-label="Tools">
+        <h2>Tool calls</h2>
+        <p id="noTools" class="empty">None yet. In the first role, try “Can I come in on Friday?”. After switching, ask again: the new role can't call that tool.</p>
+        <ul id="tools"></ul>
+      </section>
+
+      <section class="wide" aria-label="Results">
+        <div class="row" style="margin: 0 0 8px"><h2 style="margin: 0">Switches</h2><button id="save" disabled>Save as JSON</button></div>
+        <p id="summary" class="empty">None yet.</p>
+        <div class="scroll">
+          <table hidden id="table">
+            <thead><tr><th>Time</th><th>Asked for</th><th>Dissolve</th><th>Confirmed after</th><th>Longest frame gap</th><th>Result</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script src="/anam.js"></script>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const { createClient, AnamEvent } = window.anam;
+      const video = $('video');
+      const results = [];
+      let client = null;
+      let choices = null;
+      let live = {};
+      let soaking = false;
+      let audioTimer = null;
+
+      const say = (text, bad = false) => {
+        $('status').textContent = text;
+        $('status').dataset.bad = bad;
+      };
+      const short = (id) => (id.length > 14 ? `${id.slice(0, 8)}…` : id);
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      // Frame arrival times, to see whether a switch stalls the picture.
+      const frames = [];
+      const onFrame = (now) => {
+        frames.push(now);
+        if (frames.length > 600) frames.shift();
+        video.requestVideoFrameCallback?.(onFrame);
+      };
+      video.requestVideoFrameCallback?.(onFrame);
+      const longestGap = (from, to) => {
+        const seen = frames.filter((at) => at >= from && at <= to);
+        const gaps = seen.slice(1).map((at, index) => at - seen[index]);
+        return gaps.length ? Math.round(Math.max(...gaps)) : null;
+      };
+
+      function drawChoices() {
+        const groups = [
+          ['roles', 'role', choices.roles.map(({ name }) => name), 'No roles in session.json.'],
+          ['avatars', 'avatarId', choices.avatarIds, 'No avatars.'],
+          ['voices', 'voiceId', choices.voiceIds, 'No voices.'],
+        ];
+        for (const [holder, field, values, none] of groups) {
+          $(holder).replaceChildren(
+            ...values.map((value) => {
+              const button = document.createElement('button');
+              button.textContent = field === 'role' ? value : short(value);
+              button.title = value;
+              button.disabled = !client;
+              button.setAttribute('aria-pressed', String(live[field] === value));
+              button.onclick = () => change({ [field]: value });
+              return button;
+            }),
+          );
+          if (!values.length) $(holder).textContent = none;
+        }
+      }
+
+      function drawResults() {
+        const worked = results.filter(({ ok }) => ok).map(({ ms }) => ms).sort((a, b) => a - b);
+        const at = (share) => worked[Math.min(worked.length - 1, Math.floor(worked.length * share))];
+        $('table').hidden = !results.length;
+        $('save').disabled = !results.length;
+        $('summary').textContent = results.length
+          ? `${worked.length} of ${results.length} confirmed` +
+            (worked.length ? `. Half within ${at(0.5)} ms, 95% within ${at(0.95)} ms.` : '.')
+          : 'None yet.';
+        $('rows').replaceChildren(
+          ...results.slice(-100).reverse().map((entry) => {
+            const row = document.createElement('tr');
+            const cells = [
+              new Date(entry.at).toLocaleTimeString(),
+              Object.values(entry.wanted).map(short).join(', '),
+              entry.transitionMs === undefined ? '–' : `${entry.transitionMs} ms`,
+              `${entry.ms} ms`,
+              entry.gapMs == null ? '–' : `${entry.gapMs} ms`,
+              entry.ok ? 'Confirmed' : entry.error,
+            ];
+            row.append(...cells.map((text) => Object.assign(document.createElement('td'), { textContent: text })));
+            return row;
+          }),
+        );
+      }
+
+      async function change(wanted) {
+        const transitionMs = wanted.voiceId ? undefined : Number($('transition').value);
+        const started = performance.now();
+        const entry = { at: Date.now(), sessionId: client?.getActiveSessionId(), wanted, transitionMs };
+        say(`Switching to ${Object.values(wanted).map(short).join(', ')}…`);
+        try {
+          await client.switchPersona({ ...wanted, transitionMs });
+          entry.ok = true;
+          say('Switched.');
+        } catch (error) {
+          entry.ok = false;
+          entry.error = error.message;
+          say(error.message, true);
+        }
+        entry.ms = Math.round(performance.now() - started);
+        results.push(entry);
+        drawResults();
+        // Two seconds covers the dissolve and the frames already on their way.
+        await wait(2000 + (transitionMs ?? 0));
+        entry.gapMs = longestGap(started, performance.now());
+        drawResults();
+      }
+
+      function ended(message, bad) {
+        client = null;
+        live = {};
+        soaking = false;
+        stopAudio();
+        for (const id of ['stop', 'soak', 'play', 'loop']) $(id).disabled = true;
+        $('start').disabled = false;
+        $('soak').textContent = 'Run';
+        say(message, bad);
+        drawChoices();
+      }
+
+      $('start').onclick = async () => {
+        $('start').disabled = true;
+        say('Starting…');
+        try {
+          const answer = await fetch('/session-token', { method: 'POST' });
+          const { sessionToken, ...problem } = await answer.json();
+          if (!sessionToken) throw new Error(problem.message ?? problem.error ?? `HTTP ${answer.status}`);
+          const starting = createClient(sessionToken, {
+            api: { baseUrl: location.origin },
+            disableInputAudio: choices.audioPassthrough,
+          });
+          starting.addListener(AnamEvent.SESSION_READY, (id) => {
+            client = starting;
+            live = { role: choices.roles[0]?.name, avatarId: choices.avatarIds[0], voiceId: choices.voiceIds[0] };
+            $('session').textContent = `Session ${id}`;
+            $('stop').disabled = $('soak').disabled = false;
+            $('play').disabled = $('loop').disabled = !$('file').files.length;
+            say('In a call.');
+            drawChoices();
+          });
+          starting.addListener(AnamEvent.PERSONA_CONFIG_UPDATE_APPLIED, ({ changedFields }) => {
+            for (const field of ['role', 'avatarId', 'voiceId']) {
+              if (changedFields[field]) live[field] = changedFields[field].after;
+            }
+            drawChoices();
+          });
+          starting.addListener(AnamEvent.SERVER_WARNING, (message) => say(message, true));
+          starting.addListener(AnamEvent.CONNECTION_CLOSED, (reason, details) =>
+            ended(`Call ended: ${details ?? reason}`, reason !== 'CONNECTION_CLOSED_CODE_NORMAL'),
+          );
+          for (const name of choices.tools) {
+            starting.registerToolCallHandler(name, {
+              onStart: async (call) => {
+                $('noTools').hidden = true;
+                const item = document.createElement('li');
+                item.textContent = `${new Date().toLocaleTimeString()}  ${name}(${JSON.stringify(call.arguments ?? {})}) in role “${live.role ?? 'none'}”`;
+                $('tools').prepend(item);
+                return 'Done.';
+              },
+            });
+          }
+          await starting.streamToVideoElement('video');
+        } catch (error) {
+          ended(`Could not start: ${error.message}`, true);
+        }
+      };
+
+      $('stop').onclick = () => client?.stopStreaming();
+      $('transition').oninput = () => {
+        $('transitionValue').textContent = $('transition').value === '0' ? 'none, a straight cut' : `${$('transition').value} ms`;
+      };
+
+      $('soak').onclick = async () => {
+        if (soaking) {
+          soaking = false;
+          return;
+        }
+        const field = $('soakKind').value;
+        const values = field === 'role' ? choices.roles.map(({ name }) => name) : choices.avatarIds;
+        if (values.length < 2) return say(`session.json needs two ${field === 'role' ? 'roles' : 'avatars'}.`, true);
+        soaking = true;
+        $('soak').textContent = 'Stop';
+        const count = Number($('soakCount').value);
+        const gap = Number($('soakGap').value) * 1000;
+        for (let done = 0; done < count && soaking; done += 1) {
+          change({ [field]: values[(done + 1) % values.length] });
+          await wait(gap);
+        }
+        soaking = false;
+        $('soak').textContent = 'Run';
+      };
+
+      $('save').onclick = () => {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' }));
+        link.download = 'live-switches.json';
+        link.click();
+        URL.revokeObjectURL(link.href);
+      };
+
+      // Audio passthrough: send the chosen file as 24 kHz PCM in 100 ms pieces, at the speed it plays.
+      async function playAudio(repeat) {
+        stopAudio();
+        const context = new OfflineAudioContext(1, 1, 24000);
+        const decoded = await context.decodeAudioData(await $('file').files[0].arrayBuffer());
+        const samples = Int16Array.from(decoded.getChannelData(0), (value) => Math.max(-1, Math.min(1, value)) * 32767);
+        const stream = client.createAgentAudioInputStream({ encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 });
+        const size = 2400;
+        let position = 0;
+        audioTimer = setInterval(() => {
+          stream.sendAudioChunk(new Uint8Array(samples.slice(position, position + size).buffer));
+          position += size;
+          if (position < samples.length) return;
+          stream.endSequence();
+          position = 0;
+          if (!repeat) stopAudio();
+        }, 100);
+      }
+      function stopAudio() {
+        clearInterval(audioTimer);
+        audioTimer = null;
+        $('loop').setAttribute('aria-pressed', 'false');
+      }
+      $('file').onchange = () => ($('play').disabled = $('loop').disabled = !client);
+      $('play').onclick = () => playAudio(false).catch((error) => say(error.message, true));
+      $('loop').onclick = () => {
+        if (audioTimer) return stopAudio();
+        playAudio(true).then(() => $('loop').setAttribute('aria-pressed', 'true'), (error) => say(error.message, true));
+      };
+
+      fetch('/choices')
+        .then(async (answer) => {
+          choices = await answer.json();
+          if (!answer.ok) throw new Error(choices.error);
+          $('audio').hidden = !choices.audioPassthrough;
+          drawChoices();
+        })
+        .catch((error) => {
+          $('start').disabled = true;
+          say(`Could not read session.json: ${error.message}`, true);
+        });
+    </script>
+  </body>
+</html>
