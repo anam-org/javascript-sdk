@@ -13,3 +13,4 @@ node_modules/
 # Build files
 dist
 docs
+examples/live-switch/session.json
