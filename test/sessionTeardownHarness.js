@@ -19,6 +19,7 @@ const {
 } = require('../dist/main/types');
 
 globalThis.WebSocket ??= { OPEN: 1 };
+globalThis.document ??= { getElementById: () => ({}) };
 
 const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
 
