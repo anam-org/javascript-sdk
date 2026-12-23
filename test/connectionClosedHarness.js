@@ -324,6 +324,92 @@ async function testSignallingExhaustedDuringInitialAnswer() {
   assert.equal(pc.connectionState, 'closed');
 }
 
+// Closes the socket for the last time, once every reconnection is used up.
+async function exhaustSignalling(client) {
+  const signalling = client.signallingClient;
+  const socket = { readyState: 3, close() {} };
+  signalling.socket = socket;
+  signalling.wsConnectionAttempts = 1000;
+  await signalling.onClose(socket, { code: 1006, reason: '', wasClean: false });
+  await flushPromises();
+}
+
+function attachMicrophone(client) {
+  const track = {
+    stopped: false,
+    stop() {
+      track.stopped = true;
+    },
+  };
+  client.inputAudioStream = { getTracks: () => [track] };
+  return track;
+}
+
+async function testSignallingGivingUpReleasesMicrophoneAndConnection() {
+  const { client, pc, closed } = createClient();
+  const track = attachMicrophone(client);
+  let atEvent;
+  client.publicEventEmitter.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    atEvent = { stopped: track.stopped, state: pc.connectionState };
+  });
+
+  await exhaustSignalling(client);
+
+  assert.deepEqual(closed, [
+    [ConnectionClosedCode.SIGNALLING_CLIENT_CONNECTION_FAILURE],
+  ]);
+  // The event comes first, as on the other close paths.
+  assert.deepEqual(atEvent, { stopped: false, state: 'connected' });
+  assert.equal(track.stopped, true, 'microphone must be released');
+  assert.equal(pc.connectionState, 'closed');
+  assert.equal(client.getPeerConnection(), null);
+}
+
+async function testSignallingGivingUpSurvivesAThrowingListener() {
+  const { client, pc } = createClient();
+  const track = attachMicrophone(client);
+  client.publicEventEmitter.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    throw new Error('close listener failed');
+  });
+
+  await assert.rejects(exhaustSignalling(client), /close listener failed/);
+  await flushPromises();
+
+  assert.equal(track.stopped, true);
+  assert.equal(pc.connectionState, 'closed');
+}
+
+async function testSignallingGivingUpReportsAbortedIceRestart() {
+  const { client } = createClient();
+  const outcomes = [];
+  client.sendIceRestartMetric = (outcome) => {
+    outcomes.push([outcome, client.iceRestartEpisodeStartMs !== null]);
+  };
+  client.iceRestartEpisodeStartMs = 0;
+
+  await exhaustSignalling(client);
+
+  assert.deepEqual(outcomes, [['aborted', true]]);
+}
+
+async function testStoppingFromTheSignallingCloseListenerShutsDownOnce() {
+  const { client, pc, closed } = createClient();
+  let closeCalls = 0;
+  const close = pc.close;
+  pc.close = () => {
+    closeCalls += 1;
+    close();
+  };
+  client.publicEventEmitter.addListener(AnamEvent.CONNECTION_CLOSED, () => {
+    void client.stopConnection();
+  });
+
+  await exhaustSignalling(client);
+
+  assert.equal(closeCalls, 1);
+  assert.equal(closed.length, 1);
+}
+
 async function main() {
   setClientMetricsDisabled(true);
   await testMediaReasonCodesReportWebrtcFailure();
@@ -336,6 +422,10 @@ async function main() {
   await testEndSessionRecordsReasonCode();
   await testRejectedStatsStillReleasesResources();
   await testSignallingExhaustedDuringInitialAnswer();
+  await testSignallingGivingUpReleasesMicrophoneAndConnection();
+  await testSignallingGivingUpSurvivesAThrowingListener();
+  await testSignallingGivingUpReportsAbortedIceRestart();
+  await testStoppingFromTheSignallingCloseListenerShutsDownOnce();
   console.log('connection closed harness passed');
 }
 
