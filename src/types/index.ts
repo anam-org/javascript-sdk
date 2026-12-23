@@ -9,6 +9,10 @@ export type {
   PersonaConfig,
   PersonaConfigUpdateAppliedEvent,
 } from './PersonaConfig';
+export type {
+  SwitchPersonaOptions,
+  SwitchPersonaResult,
+} from './SwitchPersona';
 export type { ApiGatewayConfig } from './ApiGatewayConfig';
 export type { InputAudioState } from './InputAudioState';
 export { AudioPermissionState } from './InputAudioState';
