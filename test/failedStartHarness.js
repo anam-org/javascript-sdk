@@ -87,20 +87,15 @@ async function testElementRenderedJustAfterTheCallStillWorks() {
 
 async function testStopDuringTheElementWaitCancelsTheStart() {
   const { client, sessions } = createAnamClient();
-  const starts = [
-    client.streamToVideoElement('video'),
-    client.streamToVideoElement('video'),
-  ];
+  const start = client.streamToVideoElement('video');
   const stoppedAt = Date.now();
   await Promise.all([
     client.stopStreaming(),
-    ...starts.map((start) =>
-      assert.rejects(start, /stopped before it started/),
-    ),
+    assert.rejects(start, /stopped before it started/),
   ]);
   assert.ok(Date.now() - stoppedAt < 1000, 'the wait must end at once');
 
-  // The element appearing later must not start the cancelled calls.
+  // The element appearing later must not start the cancelled call.
   elements.video = {};
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(sessions.length, 0);
@@ -109,6 +104,38 @@ async function testStopDuringTheElementWaitCancelsTheStart() {
   // A call made after the stop is not affected by it.
   delete elements.video;
   const next = client.streamToVideoElement('video');
+  elements.video = {};
+  await next;
+  assert.equal(sessions.length, 1);
+  assert.equal(client.isStreaming(), true);
+}
+
+async function testSecondStartDuringTheElementWaitIsRefused() {
+  const { client, sessions } = createAnamClient();
+  const first = client.streamToVideoElement('video');
+  await assert.rejects(
+    client.streamToVideoElement('video'),
+    /^Error: Already streaming$/,
+  );
+  await assert.rejects(client.stream(), /^Error: Already streaming$/);
+
+  // The refused calls leave the first one alone, and stop reaches its session.
+  elements.video = {};
+  await first;
+  assert.equal(sessions.length, 1, 'only one session may start');
+  assert.equal(sessions[0].started, 1);
+  await client.stopStreaming();
+  assert.equal(sessions[0].stopped, 1);
+}
+
+async function testStartWorksRightAfterACancelledWait() {
+  const { client, sessions } = createAnamClient();
+  const cancelled = client.streamToVideoElement('video');
+  const stop = client.stopStreaming();
+  // Called at once, before the cancelled call has rejected.
+  const next = client.streamToVideoElement('video');
+  await assert.rejects(cancelled, /stopped before it started/);
+  await stop;
   elements.video = {};
   await next;
   assert.equal(sessions.length, 1);
@@ -125,10 +152,7 @@ async function testElementRemovedDuringTheStartCanBeRetried() {
       throw new Error('element is gone');
     };
   };
-  await assert.rejects(
-    client.streamToVideoElement('video'),
-    /element is gone/,
-  );
+  await assert.rejects(client.streamToVideoElement('video'), /element is gone/);
   assert.equal(sessions[0].stopped, 1);
   assert.equal(client.isStreaming(), false);
   assert.equal(client.getActiveSessionId(), null);
@@ -229,6 +253,8 @@ async function main() {
   await testMissingElementUsesNoSessionAndCanBeRetried();
   await testElementRenderedJustAfterTheCallStillWorks();
   await testStopDuringTheElementWaitCancelsTheStart();
+  await testSecondStartDuringTheElementWaitIsRefused();
+  await testStartWorksRightAfterACancelledWait();
   await testElementRemovedDuringTheStartCanBeRetried();
   await testStreamRejectsWhenTheConnectionCloses();
   await testStreamRejectsWhenStoppedDuringTheStart();

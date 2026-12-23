@@ -71,8 +71,10 @@ export default class AnamClient {
   private _isStreaming = false;
   // Every stopStreaming() teardown still running, by the client it stops.
   private readonly pendingStops = new Map<StreamingClient, Promise<void>>();
-  // Cancels each streamToVideoElement() call that is waiting for its element.
-  private readonly videoElementWaits = new Set<() => void>();
+  // Cancels the streamToVideoElement() call that is waiting for its element.
+  // While it is set, another start is refused: both would start a session, and
+  // stopStreaming() could reach only one of them.
+  private cancelVideoElementWait: (() => void) | null = null;
 
   constructor(
     sessionToken: string | undefined,
@@ -409,7 +411,7 @@ export default class AnamClient {
   public async stream(
     userProvidedAudioStream?: MediaStream,
   ): Promise<MediaStream[]> {
-    if (this._isStreaming) {
+    if (this._isStreaming || this.cancelVideoElementWait) {
       throw new Error('Already streaming');
     }
     const connectionMilestones = this.startConnectionAttempt();
@@ -537,7 +539,7 @@ export default class AnamClient {
       const deadline = Date.now() + VIDEO_ELEMENT_TIMEOUT_MS;
       const settle = (finish: () => void) => {
         clearInterval(poll);
-        this.videoElementWaits.delete(cancel);
+        this.cancelVideoElementWait = null;
         finish();
       };
       const cancel = () =>
@@ -555,7 +557,7 @@ export default class AnamClient {
           );
         }
       }, VIDEO_ELEMENT_POLL_MS);
-      this.videoElementWaits.add(cancel);
+      this.cancelVideoElementWait = cancel;
     });
   }
 
@@ -581,7 +583,7 @@ export default class AnamClient {
     // the first await lets a call made while a session is stopping (e.g. from
     // a CONNECTION_CLOSED listener) pass the check once that session is
     // cleared, with no streaming client to start.
-    if (this._isStreaming) {
+    if (this._isStreaming || this.cancelVideoElementWait) {
       throw new Error('Already streaming');
     }
     if (videoElementId && !document.getElementById(videoElementId)) {
@@ -833,7 +835,7 @@ export default class AnamClient {
   }
 
   public stopStreaming(): Promise<void> {
-    Array.from(this.videoElementWaits).forEach((cancel) => cancel());
+    this.cancelVideoElementWait?.();
     const streamingClient = this.streamingClient;
     if (!streamingClient || this.pendingStops.has(streamingClient)) {
       // A repeat call, including one from a CONNECTION_CLOSED listener, waits
