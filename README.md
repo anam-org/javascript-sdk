@@ -260,6 +260,32 @@ directorNotes: {
 }
 ```
 
+### Switching the avatar, voice or role mid-session
+
+`switchPersona` changes a running session without a new session or a reconnect. It's in beta: your organization needs it turned on, and it works on Cara 4 avatars over WebRTC, with Cartesia and Fish Audio voices.
+
+List everything the session may switch to when your server makes the session token, in `personaConfig.liveSwitch`:
+
+```jsonc
+"liveSwitch": {
+  "roles": [
+    // The call starts in the first role.
+    { "name": "nurse", "systemPrompt": "You are a nurse…", "toolNames": ["book_visit"] },
+    { "name": "patient", "avatarId": "…", "voiceId": "…", "systemPrompt": "You are a patient…", "toolNames": [] }
+  ]
+}
+```
+
+```typescript
+// The face dissolves over 300 ms. The prompt, tools and voice change from the next reply.
+await anamClient.switchPersona({ role: 'patient', transitionMs: 300 });
+
+// Or switch a face or a voice on its own, from liveSwitch.avatarIds and liveSwitch.voiceIds.
+await anamClient.switchPersona({ avatarId: '…', transitionMs: 0 });
+```
+
+The promise resolves when Anam confirms the switch and rejects if it's refused. Anyone in the call can switch to any listed role from their browser, so only list roles that are safe for that person.
+
 ### Sending Director Note cues mid-session
 
 On Cara 4 you can use `sendDirectorNoteCue` to change the performance as a conversation unfolds. Cues use the engine's dedicated cue path, so they do not purge buffered audio or video. Data-channel cues are primarily for audio-passthrough sessions; for Turnkey sessions, prefer inline cue tags in persona speech text.
