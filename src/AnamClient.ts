@@ -71,6 +71,8 @@ export default class AnamClient {
   private _isStreaming = false;
   // Every stopStreaming() teardown still running, by the client it stops.
   private readonly pendingStops = new Map<StreamingClient, Promise<void>>();
+  // Cancels each streamToVideoElement() call that is waiting for its element.
+  private readonly videoElementWaits = new Set<() => void>();
 
   constructor(
     sessionToken: string | undefined,
@@ -529,16 +531,32 @@ export default class AnamClient {
   // The wait is for apps that render the element around the time they
   // call streamToVideoElement(): it only had to exist once the session had
   // started.
-  private async waitForVideoElement(videoElementId: string): Promise<void> {
-    const deadline = Date.now() + VIDEO_ELEMENT_TIMEOUT_MS;
-    while (!document.getElementById(videoElementId)) {
-      if (Date.now() >= deadline) {
-        throw new Error(`Video element with id ${videoElementId} not found`);
-      }
-      await new Promise((resolve) =>
-        setTimeout(resolve, VIDEO_ELEMENT_POLL_MS),
-      );
-    }
+  // stopStreaming() ends the wait at once, and then no session is started.
+  private waitForVideoElement(videoElementId: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + VIDEO_ELEMENT_TIMEOUT_MS;
+      const settle = (finish: () => void) => {
+        clearInterval(poll);
+        this.videoElementWaits.delete(cancel);
+        finish();
+      };
+      const cancel = () =>
+        settle(() =>
+          reject(new Error('Streaming was stopped before it started')),
+        );
+      const poll = setInterval(() => {
+        if (document.getElementById(videoElementId)) {
+          settle(resolve);
+        } else if (Date.now() >= deadline) {
+          settle(() =>
+            reject(
+              new Error(`Video element with id ${videoElementId} not found`),
+            ),
+          );
+        }
+      }, VIDEO_ELEMENT_POLL_MS);
+      this.videoElementWaits.add(cancel);
+    });
   }
 
   /**
@@ -815,6 +833,7 @@ export default class AnamClient {
   }
 
   public stopStreaming(): Promise<void> {
+    Array.from(this.videoElementWaits).forEach((cancel) => cancel());
     const streamingClient = this.streamingClient;
     if (!streamingClient || this.pendingStops.has(streamingClient)) {
       // A repeat call, including one from a CONNECTION_CLOSED listener, waits

@@ -85,6 +85,36 @@ async function testElementRenderedJustAfterTheCallStillWorks() {
   assert.equal(sessions[0].started, 1);
 }
 
+async function testStopDuringTheElementWaitCancelsTheStart() {
+  const { client, sessions } = createAnamClient();
+  const starts = [
+    client.streamToVideoElement('video'),
+    client.streamToVideoElement('video'),
+  ];
+  const stoppedAt = Date.now();
+  await Promise.all([
+    client.stopStreaming(),
+    ...starts.map((start) =>
+      assert.rejects(start, /stopped before it started/),
+    ),
+  ]);
+  assert.ok(Date.now() - stoppedAt < 1000, 'the wait must end at once');
+
+  // The element appearing later must not start the cancelled calls.
+  elements.video = {};
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(sessions.length, 0);
+  assert.equal(client.isStreaming(), false);
+
+  // A call made after the stop is not affected by it.
+  delete elements.video;
+  const next = client.streamToVideoElement('video');
+  elements.video = {};
+  await next;
+  assert.equal(sessions.length, 1);
+  assert.equal(client.isStreaming(), true);
+}
+
 async function testElementRemovedDuringTheStartCanBeRetried() {
   const { client, sessions } = createAnamClient();
   elements.video = {};
@@ -198,6 +228,7 @@ async function main() {
   setClientMetricsDisabled(true);
   await testMissingElementUsesNoSessionAndCanBeRetried();
   await testElementRenderedJustAfterTheCallStillWorks();
+  await testStopDuringTheElementWaitCancelsTheStart();
   await testElementRemovedDuringTheStartCanBeRetried();
   await testStreamRejectsWhenTheConnectionCloses();
   await testStreamRejectsWhenStoppedDuringTheStart();
