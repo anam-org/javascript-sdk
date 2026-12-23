@@ -370,7 +370,10 @@ async function testNewSessionNeverInheritsPendingPermission() {
 
 // ---- StreamingClient microphone cleanup ----
 
-function createStreamingClient({ connectionState = 'connected' } = {}) {
+function createStreamingClient({
+  connectionState = 'connected',
+  userProvidedMediaStream,
+} = {}) {
   const publicEventEmitter = new PublicEventEmitter();
   const events = [];
   for (const event of [
@@ -389,6 +392,7 @@ function createStreamingClient({ connectionState = 'connected' } = {}) {
           isMuted: false,
           permissionState: AudioPermissionState.NOT_REQUESTED,
         },
+        userProvidedMediaStream,
       },
       signalling: { url: { baseUrl: 'engine.test' } },
       engine: { baseUrl: 'https://engine.test' },
@@ -506,6 +510,169 @@ async function testLateDeviceSwitchIsReleased() {
   assert.deepEqual(events, []);
 }
 
+// ---- Audio streams the caller provides ----
+
+function callerStream({ enabled = true } = {}) {
+  const track = {
+    kind: 'audio',
+    stopped: 0,
+    enabled,
+    stop() {
+      track.stopped += 1;
+    },
+    getSettings: () => ({}),
+  };
+  return { track, getTracks: () => [track], getAudioTracks: () => [track] };
+}
+
+// A client on a caller's stream, with the audio sender a transceiver creates.
+// `sender.hears()` is what reaches Anam: nothing at all without a track.
+async function createClientWithCallerStream({
+  isMuted = false,
+  enabled = true,
+} = {}) {
+  const stream = callerStream({ enabled });
+  const { client, added } = createStreamingClient({
+    userProvidedMediaStream: stream,
+  });
+  const { peerConnection } = client;
+  const sender = {
+    track: null,
+    dtmf: {},
+    heard: [],
+    hears() {
+      if (!sender.track || peerConnection.connectionState === 'closed') {
+        return 'nothing';
+      }
+      return sender.track.enabled ? 'voice' : 'silence';
+    },
+    async replaceTrack(track) {
+      sender.track = track;
+      sender.heard.push(sender.hears());
+    },
+  };
+  peerConnection.getSenders = () => [sender];
+  client.inputAudioState = { ...client.inputAudioState, isMuted };
+  await client.setupAudioTrack('user_provided');
+  return { client, stream, sender, added };
+}
+
+async function testStopLeavesACallersTrackRunning() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+  assert.equal(client.getInputAudioStream(), stream);
+  assert.equal(sender.hears(), 'voice');
+  await client.stopConnection();
+  assert.equal(stream.track.stopped, 0);
+  assert.equal(stream.track.enabled, true);
+  assert.equal(client.getInputAudioStream(), null);
+}
+
+async function testMuteSendsSilenceFromACallersTrack() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+  assert.equal(client.muteInputAudio().isMuted, true);
+  assert.equal(sender.hears(), 'silence', 'audio must keep flowing');
+  assert.equal(client.unmuteInputAudio().isMuted, false);
+  assert.equal(sender.hears(), 'voice');
+  assert.equal(stream.track.stopped, 0);
+}
+
+// An ElevenLabs agent session ends after 20 s if no audio ever arrives.
+async function testSessionThatStartsMutedSendsSilence() {
+  const { client, stream, sender } = await createClientWithCallerStream({
+    isMuted: true,
+  });
+  assert.deepEqual(sender.heard, ['silence'], 'never voice, never nothing');
+  client.unmuteInputAudio();
+  assert.equal(sender.hears(), 'voice');
+  assert.equal(stream.track.stopped, 0);
+}
+
+async function testStopWhileMutedRestoresACallersTrack() {
+  for (const enabled of [true, false]) {
+    const { client, stream } = await createClientWithCallerStream({ enabled });
+    client.muteInputAudio();
+    client.muteInputAudio();
+    assert.equal(stream.track.enabled, false);
+    await client.stopConnection();
+    assert.equal(stream.track.enabled, enabled, 'as the caller left it');
+    assert.equal(stream.track.stopped, 0);
+  }
+}
+
+async function testDeviceChangeLeavesACallersTrackRunning() {
+  for (const isMuted of [false, true]) {
+    const { client, stream, sender, added } =
+      await createClientWithCallerStream();
+    if (isMuted) client.muteInputAudio();
+    const mic = stubMicrophone();
+    const switching = client.changeAudioInputDevice('microphone-2');
+    mic.grant();
+    await switching;
+
+    const [own] = mic.streams;
+    assert.equal(stream.track.stopped, 0);
+    assert.equal(stream.track.enabled, true, 'as the caller left it');
+    assert.equal(sender.track, own.track);
+    assert.equal(sender.hears(), isMuted ? 'silence' : 'voice');
+    assert.deepEqual(added, []);
+    // From here on the SDK owns the microphone, as before.
+    client.muteInputAudio();
+    assert.equal(own.track.enabled, false);
+    assert.equal(stream.track.enabled, true);
+    client.unmuteInputAudio();
+    assert.equal(own.track.enabled, true);
+    await client.stopConnection();
+    assert.equal(own.track.stopped, 1);
+    assert.equal(stream.track.stopped, 0);
+  }
+}
+
+async function testMutedTrackStillAttachedAfterADeviceChangeStaysSilent() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+  client.muteInputAudio();
+  sender.replaceTrack = async () => {
+    throw new Error('replaceTrack failed');
+  };
+  const mic = stubMicrophone();
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const switching = client.changeAudioInputDevice('microphone-2');
+    mic.grant();
+    await switching;
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(sender.hears(), 'silence', 'a muted voice must not be sent');
+  await client.stopConnection();
+  assert.equal(stream.track.enabled, true);
+}
+
+async function testFailedDeviceChangeKeepsACallersTrack() {
+  const { client, stream, sender } = await createClientWithCallerStream();
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: () => Promise.reject(new Error('no such device')),
+      },
+    },
+  });
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      client.changeAudioInputDevice('missing'),
+      /no such device/,
+    );
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(sender.hears(), 'voice', 'the call must go on as before');
+  await client.stopConnection();
+  assert.equal(stream.track.stopped, 0);
+}
+
 async function main() {
   setClientMetricsDisabled(true);
   await testCloseListenerThatStopsAgainDoesNotRecurse();
@@ -526,6 +693,13 @@ async function main() {
   await testLatePermissionGrantIsReleased();
   await testPermissionGrantDuringCallIsAttached();
   await testLateDeviceSwitchIsReleased();
+  await testStopLeavesACallersTrackRunning();
+  await testMuteSendsSilenceFromACallersTrack();
+  await testSessionThatStartsMutedSendsSilence();
+  await testStopWhileMutedRestoresACallersTrack();
+  await testDeviceChangeLeavesACallersTrackRunning();
+  await testMutedTrackStillAttachedAfterADeviceChangeStaysSilent();
+  await testFailedDeviceChangeKeepsACallersTrack();
   await flushPromises();
   console.log('session teardown harness passed');
 }

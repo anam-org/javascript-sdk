@@ -71,6 +71,24 @@ To stop a session use the `stopStreaming` method.
 anamClient.stopStreaming();
 ```
 
+### Using your own microphone stream
+
+Pass a `MediaStream` as the second argument to use audio you capture yourself:
+
+```typescript
+const microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
+await anamClient.streamToVideoElement('video-element-id', microphone);
+```
+
+Its tracks stay yours, so you can share them with, for example, a `MediaRecorder`. The SDK never stops them: `stopStreaming()` and `changeAudioInputDevice()` leave them running. Stop them yourself when you no longer need the microphone, or the browser keeps showing it as in use.
+
+`muteInputAudio()` sets `enabled` to `false` on your track, so everything else that uses the track gets silence too. The SDK sets `enabled` back to what it was when the session ends or the input device changes.
+
+```typescript
+await anamClient.stopStreaming();
+microphone.getTracks().forEach((track) => track.stop());
+```
+
 ## Usage in production
 
 When deploying to production it is important not to publicly expose your API key. To avoid this issue you should first exchange your API key for a short-lived session token on the server side. Session tokens can then be passed to the client and used to initialise the Anam SDK.
