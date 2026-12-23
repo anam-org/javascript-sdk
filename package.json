@@ -59,6 +59,7 @@
     "test:harness:tool-call-handlers": "node test/toolCallHandlersHarness.js",
     "test:harness:sdp-over-http": "node test/sdpOverHttpHarness.js",
     "test:harness:session-teardown": "node test/sessionTeardownHarness.js",
+    "test:harness:server-echo-cancellation": "node test/serverEchoCancellationHarness.js",
     "watch": "nodemon -e ts --watch src --exec \"npm run build\"",
     "prepare": "npm run build"
   },

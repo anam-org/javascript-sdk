@@ -40,6 +40,7 @@ import {
 } from './types';
 import { AgentAudioInputStream } from './types/AgentAudioInputStream';
 import { TalkMessageStream } from './types/TalkMessageStream';
+import { VoiceDetectionOptions } from './types/VoiceDetectionOptions';
 import { ToolCallManager } from './modules/ToolCallManager';
 export default class AnamClient {
   private publicEventEmitter: PublicEventEmitter;
@@ -61,6 +62,7 @@ export default class AnamClient {
   private organizationId: string | null = null;
 
   private streamingClient: StreamingClient | null = null;
+  private activeSessionDisableInputAudio: boolean | null = null;
   private apiClient: CoreApiRestClient;
 
   private _isStreaming = false;
@@ -189,31 +191,27 @@ export default class AnamClient {
       return personaConfigError;
     }
 
-    // Validate voice detection configuration
-    if (options?.voiceDetection) {
-      if (options.disableInputAudio) {
-        return 'Voice detection is disabled because input audio is disabled. Please set disableInputAudio to false to enable voice detection.';
-      }
-      // End of speech sensitivity must be a number between 0 and 1
-      if (options.voiceDetection.endOfSpeechSensitivity !== undefined) {
-        if (typeof options.voiceDetection.endOfSpeechSensitivity !== 'number') {
-          return 'End of speech sensitivity must be a number';
-        }
-        if (
-          options.voiceDetection.endOfSpeechSensitivity < 0 ||
-          options.voiceDetection.endOfSpeechSensitivity > 1
-        ) {
-          return 'End of speech sensitivity must be between 0 and 1';
-        }
-      }
+    const sessionOptionsError = getSessionOptionsValidationError(
+      options?.voiceDetection,
+      options?.serverEchoCancellation,
+      options?.disableInputAudio,
+    );
+    if (sessionOptionsError) {
+      return sessionOptionsError;
     }
     return undefined;
   }
 
-  private buildStartSessionOptionsForClient(): StartSessionOptions | undefined {
+  private buildStartSessionOptionsForClient(
+    voiceDetection: VoiceDetectionOptions | undefined,
+    serverEchoCancellation: boolean | undefined,
+  ): StartSessionOptions | undefined {
     const sessionOptions: StartSessionOptions = {};
-    if (this.clientOptions?.voiceDetection) {
-      sessionOptions.voiceDetection = this.clientOptions.voiceDetection;
+    if (voiceDetection) {
+      sessionOptions.voiceDetection = voiceDetection;
+    }
+    if (serverEchoCancellation !== undefined) {
+      sessionOptions.serverEchoCancellation = serverEchoCancellation;
     }
     // return undefined if no options are set
     if (Object.keys(sessionOptions).length === 0) {
@@ -256,9 +254,39 @@ export default class AnamClient {
   ): Promise<string> {
     const config = this.personaConfig;
     this.validatePersonaConfigOrThrow(config);
+    const disableInputAudio = Boolean(this.clientOptions?.disableInputAudio);
+    const rawVoiceDetection = this.clientOptions?.voiceDetection;
+    let voiceDetection: VoiceDetectionOptions | undefined;
+    if (rawVoiceDetection) {
+      if (disableInputAudio) {
+        voiceDetection = {};
+      } else {
+        const endOfSpeechSensitivity = rawVoiceDetection.endOfSpeechSensitivity;
+        voiceDetection =
+          endOfSpeechSensitivity !== undefined
+            ? { endOfSpeechSensitivity }
+            : {};
+      }
+    }
+    const serverEchoCancellation = this.clientOptions?.serverEchoCancellation;
+    const sessionOptionsError = getSessionOptionsValidationError(
+      voiceDetection,
+      serverEchoCancellation,
+      disableInputAudio,
+    );
+    if (sessionOptionsError) {
+      throw new ClientError(
+        sessionOptionsError,
+        ErrorCode.CLIENT_ERROR_CODE_CONFIGURATION_ERROR,
+        400,
+      );
+    }
     // build session options from client options
     const sessionOptions: StartSessionOptions | undefined =
-      this.buildStartSessionOptionsForClient();
+      this.buildStartSessionOptionsForClient(
+        voiceDetection,
+        serverEchoCancellation as boolean | undefined,
+      );
     // start a new session
     connectionMilestones?.record('start_session_request_started');
     let response: StartSessionResponse;
@@ -330,11 +358,11 @@ export default class AnamClient {
           rtcConfiguration: this.clientOptions?.rtcConfiguration,
           inputAudio: {
             inputAudioState: this.inputAudioStateForNewSession(),
-            userProvidedMediaStream: this.clientOptions?.disableInputAudio
+            userProvidedMediaStream: disableInputAudio
               ? undefined
               : userProvidedAudioStream,
             audioDeviceId: this.clientOptions?.audioDeviceId,
-            disableInputAudio: this.clientOptions?.disableInputAudio,
+            disableInputAudio,
           },
           apiGateway: this.clientOptions?.api?.apiGateway,
           sdpOverHttp: sdpOverHttp === true,
@@ -352,6 +380,7 @@ export default class AnamClient {
         this.toolCallManager,
         connectionMilestones,
       );
+      this.activeSessionDisableInputAudio = disableInputAudio;
     } catch (error) {
       connectionMilestones?.publishFailure({
         failureStage: 'streaming_client_initialization',
@@ -406,7 +435,7 @@ export default class AnamClient {
       throw new Error('Already streaming');
     }
     const connectionMilestones = this.startConnectionAttempt();
-    if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
+    if (this.isInputAudioDisabled() && userProvidedAudioStream) {
       console.warn(
         'AnamClient: Input audio is disabled. User-provided audio stream will be ignored.',
       );
@@ -481,7 +510,7 @@ export default class AnamClient {
       throw new Error('Already streaming');
     }
     const connectionMilestones = this.startConnectionAttempt();
-    if (this.clientOptions?.disableInputAudio && userProvidedAudioStream) {
+    if (this.isInputAudioDisabled() && userProvidedAudioStream) {
       console.warn(
         'AnamClient: Input audio is disabled. User-provided audio stream will be ignored.',
       );
@@ -789,6 +818,7 @@ export default class AnamClient {
       // session started in the meantime.
       if (this.streamingClient === streamingClient) {
         this.streamingClient = null;
+        this.activeSessionDisableInputAudio = null;
       }
       this.sessionId = null;
       this.servedRegion = null;
@@ -834,8 +864,15 @@ export default class AnamClient {
     return this.inputAudioState;
   }
 
+  private isInputAudioDisabled(): boolean {
+    if (this.streamingClient) {
+      return this.activeSessionDisableInputAudio === true;
+    }
+    return Boolean(this.clientOptions?.disableInputAudio);
+  }
+
   public getInputAudioState(): InputAudioState {
-    if (this.clientOptions?.disableInputAudio) {
+    if (this.isInputAudioDisabled()) {
       console.warn(
         'AnamClient: Audio state will not be used because input audio is disabled.',
       );
@@ -847,12 +884,13 @@ export default class AnamClient {
     return this.inputAudioState;
   }
   public muteInputAudio(): InputAudioState {
-    if (this.clientOptions?.disableInputAudio) {
+    const inputAudioDisabled = this.isInputAudioDisabled();
+    if (inputAudioDisabled) {
       console.warn(
         'AnamClient: Input audio is disabled. Muting input audio will have no effect.',
       );
     }
-    if (this.streamingClient && !this.clientOptions?.disableInputAudio) {
+    if (this.streamingClient && !inputAudioDisabled) {
       this.inputAudioState = this.streamingClient.muteInputAudio();
     } else {
       this.inputAudioState = {
@@ -864,12 +902,13 @@ export default class AnamClient {
   }
 
   public unmuteInputAudio(): InputAudioState {
-    if (this.clientOptions?.disableInputAudio) {
+    const inputAudioDisabled = this.isInputAudioDisabled();
+    if (inputAudioDisabled) {
       console.warn(
         'AnamClient: Input audio is disabled. Unmuting input audio will have no effect.',
       );
     }
-    if (this.streamingClient && !this.clientOptions?.disableInputAudio) {
+    if (this.streamingClient && !inputAudioDisabled) {
       this.inputAudioState = this.streamingClient.unmuteInputAudio();
     } else {
       this.inputAudioState = {
@@ -881,7 +920,7 @@ export default class AnamClient {
   }
 
   public async changeAudioInputDevice(deviceId: string): Promise<void> {
-    if (this.clientOptions?.disableInputAudio) {
+    if (this.isInputAudioDisabled()) {
       throw new Error(
         'AnamClient: Cannot change audio input device because input audio is disabled.',
       );
@@ -1023,5 +1062,37 @@ const getPersonaConfigValidationError = (
   ) {
     return 'Director Notes expressivity must be a finite number between 0 and 1';
   }
+  return undefined;
+};
+
+const getSessionOptionsValidationError = (
+  voiceDetection: VoiceDetectionOptions | undefined,
+  serverEchoCancellation: unknown,
+  disableInputAudio: unknown,
+): string | undefined => {
+  if (voiceDetection) {
+    if (disableInputAudio) {
+      return 'Voice detection is disabled because input audio is disabled. Please set disableInputAudio to false to enable voice detection.';
+    }
+    const endOfSpeechSensitivity = voiceDetection.endOfSpeechSensitivity;
+    if (endOfSpeechSensitivity !== undefined) {
+      if (typeof endOfSpeechSensitivity !== 'number') {
+        return 'End of speech sensitivity must be a number';
+      }
+      if (endOfSpeechSensitivity < 0 || endOfSpeechSensitivity > 1) {
+        return 'End of speech sensitivity must be between 0 and 1';
+      }
+    }
+  }
+
+  if (serverEchoCancellation !== undefined) {
+    if (typeof serverEchoCancellation !== 'boolean') {
+      return 'serverEchoCancellation must be a boolean';
+    }
+    if (serverEchoCancellation === true && disableInputAudio) {
+      return 'Server echo cancellation cannot be enabled when input audio is disabled. Please set disableInputAudio to false or omit serverEchoCancellation.';
+    }
+  }
+
   return undefined;
 };
