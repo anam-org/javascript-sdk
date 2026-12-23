@@ -116,13 +116,58 @@ const tests = {
     await voice;
   },
 
-  async 'rejects the latest switch when a refusal names none'() {
-    const { switcher, warn } = setUp();
-    const switched = switcher.switch({ avatarId: 'unlisted' });
+  async 'settles every repeat of a switch that was merged into one'() {
+    const { switcher, apply } = setUp();
+    const [first, between, last] = ['a', 'b', 'a'].map((avatarId) =>
+      switcher.switch({ avatarId }),
+    );
+    apply({ avatarId: 'a' });
+    assert.deepEqual(await first, { avatarId: 'a' });
+    await assert.rejects(between, /a later switch replaced it/);
+    assert.deepEqual(await last, { avatarId: 'a' });
+  },
+
+  async 'gives a late refusal to the switch it names'() {
+    const { switcher, apply, warn } = setUp();
+    const unlisted = switcher.switch({ avatarId: 'unlisted' });
+    const valid = switcher.switch({ avatarId: 'patient' });
     warn(
       'Persona config update rejected: avatarId "unlisted" is not in this session\'s liveSwitch.avatars',
     );
-    await assert.rejects(switched, /is not in this session's liveSwitch/);
+    await assert.rejects(unlisted, /"unlisted" is not in/);
+    // An update the app sent by hand is nobody's switch.
+    warn(
+      'Persona config update rejected: avatarId "other" is not in this session\'s liveSwitch.avatars',
+    );
+    assert.equal(await state(valid), 'waiting');
+    apply({ avatarId: 'patient' });
+    await valid;
+  },
+
+  async 'forgets a switch whose channel throws'() {
+    const { events, apply } = setUp();
+    let broken = true;
+    const switcher = new PersonaSwitcher(events, () => {
+      if (broken) throw new Error('InvalidStateError');
+      return true;
+    });
+    await assert.rejects(
+      switcher.switch({ avatarId: 'a' }),
+      /the data channel is not open/,
+    );
+    broken = false;
+    const retry = switcher.switch({ avatarId: 'a' });
+    apply({ avatarId: 'a' });
+    assert.deepEqual(await retry, { avatarId: 'a' });
+  },
+
+  async 'rejects the latest switch when a refusal names none'() {
+    const { switcher, warn } = setUp();
+    const switched = switcher.switch({ avatarId: 'a' });
+    warn(
+      'Persona config update rejected: avatarId, avatarTransitionMs, voiceId and role need a liveSwitch set at session start',
+    );
+    await assert.rejects(switched, /need a liveSwitch set/);
   },
 
   async 'rejects when the session ends, the channel is shut or time runs out'() {

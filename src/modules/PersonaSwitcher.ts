@@ -16,9 +16,10 @@ const REJECTED_PREFIX = 'Persona config update rejected: ';
 const FIELDS = ['role', 'avatarId', 'voiceId'] as const;
 type Field = (typeof FIELDS)[number];
 
-// The engine names the field it could not switch. Without a match the whole
-// update was refused.
-const FAILED_FIELD = /^could not switch (avatar|voice) to '(.*?)'/;
+// Most refusals name the value: `could not switch avatar to 'x'` when the
+// engine tried, `avatarId "x" is not in this session's …` when it is not listed.
+const NAMED_VALUE =
+  /(avatarId|voiceId|role|avatar|voice)(?: to)? ['"](.*?)['"]/;
 
 interface PendingSwitch {
   wanted: Map<Field, string>;
@@ -81,17 +82,17 @@ export class PersonaSwitcher {
       };
       // Waiting before it is sent, so a confirmation can't arrive unnoticed.
       this.pending.push(pending);
-      const sent = this.send(
-        JSON.stringify({
-          message_type: 'persona_config',
-          data: {
-            role,
-            avatarId,
-            voiceId,
-            avatarTransitionMs: transitionMs,
-          },
-        }),
-      );
+      let sent = false;
+      try {
+        sent = this.send(
+          JSON.stringify({
+            message_type: 'persona_config',
+            data: { role, avatarId, voiceId, avatarTransitionMs: transitionMs },
+          }),
+        );
+      } catch {
+        // A data channel that is closing throws. Same outcome: not sent.
+      }
       if (!sent) this.fail(pending, 'the data channel is not open');
     });
   }
@@ -105,19 +106,22 @@ export class PersonaSwitcher {
       const live = changedFields[field]?.after;
       if (live === undefined) continue;
       const waiting = this.pending.filter(({ wanted }) => wanted.has(field));
-      const match = waiting.findIndex(
-        ({ wanted }) => wanted.get(field) === live,
-      );
-      if (match === -1) continue;
-      for (const overtaken of waiting.slice(0, match)) {
-        this.fail(overtaken, 'a later switch replaced it');
-      }
-      const confirmed = waiting[match];
-      confirmed.result[field] = live as string;
-      confirmed.wanted.delete(field);
-      if (confirmed.wanted.size === 0) {
-        this.settle(confirmed);
-        confirmed.resolve(confirmed.result);
+      // One confirmation can answer several switches sent close together, so
+      // it settles everything up to the last one that asked for this value.
+      const last = waiting
+        .map(({ wanted }) => wanted.get(field))
+        .lastIndexOf(live as string);
+      for (const pending of waiting.slice(0, last + 1)) {
+        if (pending.wanted.get(field) !== live) {
+          this.fail(pending, 'a later switch replaced it');
+          continue;
+        }
+        pending.result[field] = live as string;
+        pending.wanted.delete(field);
+        if (pending.wanted.size === 0) {
+          this.settle(pending);
+          pending.resolve(pending.result);
+        }
       }
     }
   }
@@ -127,17 +131,21 @@ export class PersonaSwitcher {
       return;
     }
     const reason = message.slice(REJECTED_PREFIX.length);
-    const failed = FAILED_FIELD.exec(reason);
-    if (failed) {
-      const field: Field = failed[1] === 'avatar' ? 'avatarId' : 'voiceId';
+    const named = NAMED_VALUE.exec(reason);
+    if (named) {
+      const [, word, value] = named;
+      const field = (
+        word === 'avatar' || word === 'voice' ? `${word}Id` : word
+      ) as Field;
+      // A value nobody is waiting for: a role's own avatar, or an update the
+      // app sent itself.
       const pending = this.pending.find(
-        ({ wanted }) => wanted.get(field) === failed[2],
+        ({ wanted }) => wanted.get(field) === value,
       );
       if (pending) this.fail(pending, reason);
       return;
     }
-    // The refusal names no switch. Anam checks updates in the order they were
-    // sent and answers at once, so it belongs to the latest unanswered one.
+    // It names no value, so take it as the answer to the latest switch.
     const latest = this.pending[this.pending.length - 1];
     if (latest) this.fail(latest, reason);
   }
