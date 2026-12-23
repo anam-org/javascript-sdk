@@ -111,6 +111,8 @@
       let client = null;
       let choices = null;
       let live = {};
+      // The first switch to a face is reported apart: nothing has warmed the renderer for it.
+      let seen = new Set();
       let soaking = false;
       let audioTimer = null;
 
@@ -158,20 +160,20 @@
       }
 
       function drawResults() {
-        const worked = results.filter(({ ok }) => ok).map(({ ms }) => ms).sort((a, b) => a - b);
+        const worked = results.filter(({ ok, first }) => ok && !first).map(({ ms }) => ms).sort((a, b) => a - b);
         const at = (share) => worked[Math.min(worked.length - 1, Math.floor(worked.length * share))];
         $('table').hidden = !results.length;
         $('save').disabled = !results.length;
         $('summary').textContent = results.length
-          ? `${worked.length} of ${results.length} confirmed` +
-            (worked.length ? `. Half within ${at(0.5)} ms, 95% within ${at(0.95)} ms.` : '.')
+          ? `${results.filter(({ ok }) => ok).length} of ${results.length} confirmed.` +
+            (worked.length ? ` After the first switch to each: half within ${at(0.5)} ms, 95% within ${at(0.95)} ms.` : '')
           : 'None yet.';
         $('rows').replaceChildren(
           ...results.slice(-100).reverse().map((entry) => {
             const row = document.createElement('tr');
             const cells = [
               new Date(entry.at).toLocaleTimeString(),
-              Object.values(entry.wanted).map(short).join(', '),
+              Object.values(entry.wanted).map(short).join(', ') + (entry.first ? ' (first time)' : ''),
               entry.transitionMs === undefined ? '–' : `${entry.transitionMs} ms`,
               `${entry.ms} ms`,
               entry.gapMs == null ? '–' : `${entry.gapMs} ms`,
@@ -186,7 +188,9 @@
       async function change(wanted) {
         const transitionMs = wanted.voiceId ? undefined : Number($('transition').value);
         const started = performance.now();
-        const entry = { at: Date.now(), sessionId: client?.getActiveSessionId(), wanted, transitionMs };
+        const name = Object.values(wanted).join();
+        const entry = { at: Date.now(), sessionId: client?.getActiveSessionId(), wanted, transitionMs, first: !seen.has(name) };
+        seen.add(name);
         say(`Switching to ${Object.values(wanted).map(short).join(', ')}…`);
         try {
           await client.switchPersona({ ...wanted, transitionMs });
@@ -232,6 +236,7 @@
           starting.addListener(AnamEvent.SESSION_READY, (id) => {
             client = starting;
             live = { role: choices.roles[0]?.name, avatarId: choices.avatarIds[0], voiceId: choices.voiceIds[0] };
+            seen = new Set(Object.values(live));
             $('session').textContent = `Session ${id}`;
             $('stop').disabled = $('soak').disabled = false;
             $('play').disabled = $('loop').disabled = !$('file').files.length;
