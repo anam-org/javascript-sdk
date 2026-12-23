@@ -25,6 +25,7 @@ import {
   DataChannelMessage,
   InputAudioState,
   InternalEvent,
+  InternalEventCallbacks,
   SignalMessage,
   SignalMessageAction,
   StreamingClientOptions,
@@ -100,6 +101,7 @@ export class StreamingClient {
   // credentials); otherwise the engine adds them against the old generation and
   // drops them. null = not buffering (normal path).
   private iceRestartCandidateBuffer: RTCIceCandidate[] | null = null;
+  private readonly removeInternalListeners: (() => void)[] = [];
   private inputAudioStream: MediaStream | null = null;
   // True while inputAudioStream is one the caller passed in. The caller may use
   // its tracks elsewhere, so the SDK never stops them.
@@ -166,33 +168,33 @@ export class StreamingClient {
     // the public TALK_STREAM_INTERRUPTED event fires.
     this.talkStreams = new TalkMessageStreamRegistry(this.internalEventEmitter);
     // register event handlers
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEB_SOCKET_OPEN,
       this.onSignallingClientConnected.bind(this),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.SIGNAL_MESSAGE_RECEIVED,
       this.onSignalMessage.bind(this),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_STARTED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallStartedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_COMPLETED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallCompletedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_FAILED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallFailedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.TOOL_CALL_RESULT_READY,
       this.onToolCallResultReceived.bind(this),
     );
@@ -221,6 +223,19 @@ export class StreamingClient {
       options.metrics?.showPeerConnectionStatsReport ?? false;
     this.peerConnectionStatsReportOutputFormat =
       options.metrics?.peerConnectionStatsReportOutputFormat ?? 'console';
+  }
+
+  // The internal emitter belongs to AnamClient and outlives this session. A
+  // listener left on it would react to the next session's events: open a second
+  // peer connection, and report every message and tool call again.
+  private listenUntilShutdown<K extends InternalEvent>(
+    event: K,
+    callback: InternalEventCallbacks[K],
+  ) {
+    this.internalEventEmitter.addListener(event, callback);
+    this.removeInternalListeners.push(() =>
+      this.internalEventEmitter.removeListener(event, callback),
+    );
   }
 
   private onInputAudioStateChange(
@@ -1857,6 +1872,7 @@ export class StreamingClient {
       );
     }
     this.talkStreams.dispose();
+    this.removeInternalListeners.splice(0).forEach((remove) => remove());
 
     const peerConnection = this.peerConnection;
     if (peerConnection) {
