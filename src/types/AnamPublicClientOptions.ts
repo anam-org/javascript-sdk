@@ -18,8 +18,9 @@ export interface AnamPublicClientOptions {
    * or organization default. Explicit `false` opts out even when the
    * organization flag is enabled.
    *
-   * Supported only on in-house WebRTC sessions with Anam STT (not LiveKit,
-   * Agora, Daily, WHIP, ElevenLabs agent, or audio passthrough). Cannot be
+   * Supported only on in-house WebRTC sessions where Anam runs speech-to-text,
+   * with any `sttProvider` (not LiveKit, Agora, Daily, WHIP, ElevenLabs agent,
+   * or audio passthrough). Cannot be
    * combined with `disableInputAudio: true` when set to `true`.
    *
    * When enabled on a session with an engine LLM and a greeting, the opening

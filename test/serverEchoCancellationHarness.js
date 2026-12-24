@@ -175,6 +175,14 @@ async function runHarness() {
     serverEchoCancellation: false,
   });
 
+  // 5b. voiceDetection is sent as given, including keys the SDK does not know.
+  res = await captureSessionOptions({
+    voiceDetection: { endOfSpeechSensitivity: 0.5, unknownKey: 0.3 },
+  });
+  assert.deepEqual(res.capturedBody, {
+    voiceDetection: { endOfSpeechSensitivity: 0.5, unknownKey: 0.3 },
+  });
+
   // 6. Explicit false allowed with disableInputAudio: true.
   res = await captureSessionOptions({
     serverEchoCancellation: false,

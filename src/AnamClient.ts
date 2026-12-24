@@ -261,11 +261,7 @@ export default class AnamClient {
       if (disableInputAudio) {
         voiceDetection = {};
       } else {
-        const endOfSpeechSensitivity = rawVoiceDetection.endOfSpeechSensitivity;
-        voiceDetection =
-          endOfSpeechSensitivity !== undefined
-            ? { endOfSpeechSensitivity }
-            : {};
+        voiceDetection = { ...rawVoiceDetection };
       }
     }
     const serverEchoCancellation = this.clientOptions?.serverEchoCancellation;
