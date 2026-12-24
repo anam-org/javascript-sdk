@@ -4,6 +4,7 @@ import {
   sendClientMetric,
 } from '../lib/ClientMetrics';
 import { ClientConnectionMilestoneRecorder } from '../lib/ConnectionMilestones';
+import { HeldDataChannelMessages } from '../lib/HeldDataChannelMessages';
 import { SessionDataChannelNegotiation } from '../lib/sessionDataChannel';
 import {
   buildInputAudioConstraints,
@@ -102,6 +103,11 @@ export class StreamingClient {
   private iceRestartCandidateBuffer: RTCIceCandidate[] | null = null;
   private inputAudioStream: MediaStream | null = null;
   private dataChannel: RTCDataChannel | null = null;
+  // Messages sent before the data channel opens. null once it has opened or the
+  // session has shut down, and never set again: each session has its own client,
+  // so nothing held here can reach another session.
+  private heldMessages: HeldDataChannelMessages | null =
+    new HeldDataChannelMessages();
   private sessionDataChannelNegotiation: SessionDataChannelNegotiation | null =
     null;
   private videoElement: HTMLVideoElement | null = null;
@@ -488,6 +494,11 @@ export class StreamingClient {
   private onToolCallResultReceived(
     payload: ToolCallResultReceivedPayload,
   ): void {
+    // Sessions share the internal event emitter, so a slow tool handler from an
+    // earlier session also reports here.
+    if (payload.sessionId !== this.sessionId) {
+      return;
+    }
     const message: Record<string, string> = {
       session_id: payload.sessionId,
       message_type: 'tool_result',
@@ -507,12 +518,48 @@ export class StreamingClient {
     this.sendDataMessage(JSON.stringify(message));
   }
 
+  /**
+   * Sends the message, or holds it until the data channel opens. Returns false
+   * if it did neither.
+   */
   public sendDataMessage(message: string): boolean {
     if (this.dataChannel && this.dataChannel.readyState === 'open') {
       this.dataChannel.send(message);
       return true;
     }
-    return false;
+    if (!this.heldMessages) {
+      return false;
+    }
+    const held = this.heldMessages.hold(message);
+    if (!held) {
+      console.warn(
+        'Anam: message dropped. Too many messages are waiting for the data channel to open.',
+      );
+    }
+    return held;
+  }
+
+  private sendHeldMessages(dataChannel: RTCDataChannel): void {
+    const messages = this.heldMessages?.drain() ?? [];
+    this.heldMessages = null;
+    for (const message of messages) {
+      try {
+        dataChannel.send(message);
+      } catch (error) {
+        // One bad message (e.g. too large) must not lose the rest.
+        console.error('Anam: failed to send a held message:', error);
+      }
+    }
+  }
+
+  private discardHeldMessages(): void {
+    const count = this.heldMessages?.size ?? 0;
+    this.heldMessages = null;
+    if (count > 0) {
+      console.warn(
+        `Anam: ${count} message(s) were not sent because the data channel never opened.`,
+      );
+    }
   }
 
   public setMediaStreamTargetById(videoElementId: string) {
@@ -579,6 +626,7 @@ export class StreamingClient {
         'StreamingClient - sendTalkCommand: peer connection is null',
       );
     }
+    this.heldMessages?.onReplyStarted({ interruptsEarlierReply: true });
     await this.engineApiRestClient.sendTalkCommand(content);
     return;
   }
@@ -588,7 +636,11 @@ export class StreamingClient {
       // generate a random correlation uuid
       correlationId = Math.random().toString(36).substring(2, 15);
     }
-    const stream = new TalkMessageStream(correlationId, this.signallingClient);
+    const stream = new TalkMessageStream(
+      correlationId,
+      this.signallingClient,
+      () => this.heldMessages?.onReplyStarted({ interruptsEarlierReply: true }),
+    );
     this.talkStreams.register(stream);
     return stream;
   }
@@ -599,6 +651,8 @@ export class StreamingClient {
     this.agentAudioInputStream = new AgentAudioInputStream(
       config,
       this.signallingClient,
+      () =>
+        this.heldMessages?.onReplyStarted({ interruptsEarlierReply: false }),
     );
     return this.agentAudioInputStream;
   }
@@ -1513,12 +1567,20 @@ export class StreamingClient {
     negotiated: boolean,
   ) {
     dataChannel.onopen = () => {
+      // The channel can open while shutdown is still closing the connection. A
+      // new session may be starting by then, and would take the event as its own.
+      if (this.iceRestartStopped) {
+        return;
+      }
       this.dataChannel = dataChannel ?? null;
       this.connectionMilestones?.record('data_channel_open', { negotiated });
+      // Before the event, so they stay ahead of anything its listeners send.
+      this.sendHeldMessages(dataChannel);
       this.publicEventEmitter.emit(AnamEvent.DATA_CHANNEL_OPEN);
     };
     dataChannel.onclose = () => {
       this.connectionMilestones?.record('data_channel_closed');
+      this.discardHeldMessages();
     };
     // pass text message to the message history client
     dataChannel.onmessage = (event) => {
@@ -1810,6 +1872,7 @@ export class StreamingClient {
   private async shutdown() {
     this.iceRestartStopped = true;
     this.cancelIceRestart();
+    this.discardHeldMessages();
     // stop the signalling client
     try {
       this.signallingClient.stop();
