@@ -265,22 +265,10 @@ directorNotes: {
 On Cara 4 you can use `sendDirectorNoteCue` to change the performance as a conversation unfolds. Cues use the engine's dedicated cue path, so they do not purge buffered audio or video. Data-channel cues are primarily for audio-passthrough sessions; for Turnkey sessions, prefer inline cue tags in persona speech text.
 
 ```typescript
-import { AnamEvent, type DirectorNoteCueTag } from '@anam-ai/js-sdk';
+import type { DirectorNoteCueTag } from '@anam-ai/js-sdk';
 
-let cueChannelOpen = false;
-anamClient.addListener(AnamEvent.DATA_CHANNEL_OPEN, () => {
-  cueChannelOpen = true;
-});
-anamClient.addListener(AnamEvent.CONNECTION_CLOSED, () => {
-  cueChannelOpen = false;
-});
-
-// Call this later from your TTS timing callback for an active persona turn.
+// Call this from your TTS timing callback for an active persona turn.
 function onTtsCue(tag: DirectorNoteCueTag, atSeconds: number) {
-  if (!cueChannelOpen) {
-    throw new Error('Director Note cue channel is not open');
-  }
-
   anamClient.sendDirectorNoteCue(tag, { atSeconds });
 }
 
@@ -288,7 +276,21 @@ function onTtsCue(tag: DirectorNoteCueTag, atSeconds: number) {
 // report `warm` at 0 seconds and `surprised` at 1.25 seconds for that turn.
 ```
 
-Register the listener before starting the stream so it cannot miss the event. Sending before `DATA_CHANNEL_OPEN` throws instead of silently dropping the cue. Omitting timing applies the cue immediately. `inSeconds` is a delay from now during an active response, while `atSeconds` is an absolute offset from the start of persona speech and is preferred when aligning cues to generated audio; provide at most one. Runtime cue tags also include cue-only styles such as `laughter`, `curious`, `concerned`, and `surprised` that are not available as session-start `presetStyle` values.
+You don't need to wait for `DATA_CHANNEL_OPEN`; see [Messages sent before the data channel opens](#messages-sent-before-the-data-channel-opens). Omitting timing applies the cue immediately. `inSeconds` is a delay from now during an active response, while `atSeconds` is an absolute offset from the start of persona speech and is preferred when aligning cues to generated audio; provide at most one. Runtime cue tags also include cue-only styles such as `laughter`, `curious`, `concerned`, and `surprised` that are not available as session-start `presetStyle` values.
+
+### Messages sent before the data channel opens
+
+User messages, context, interrupts, Director Note cues, tool results and `sendDataMessage()` use a data channel that can open shortly after `SESSION_READY`. The SDK holds up to 100 messages sent before then and sends them in order just before it emits `DATA_CHANNEL_OPEN`.
+
+Some held messages are dropped because they would affect the wrong reply:
+
+- `interruptPersona()` drops the cues held before it.
+- Starting a new reply with `talk()`, a talk stream or agent audio drops a held interrupt. `talk()` and talk streams interrupt the earlier reply anyway. Agent audio plays after the earlier reply finishes, so its cues are dropped too: the engine would apply them to the earlier reply.
+- Cues and interrupts are dropped after 5 seconds.
+
+If a short agent audio reply finishes playing before the channel opens, its held cues can still apply to the next reply. To avoid that, call `interruptPersona()` before the next reply. The next reply's own cues are then dropped too if its audio starts before the channel opens.
+
+Held messages are never carried into another session. If the session ends before the channel opens, the SDK logs a warning with the number of messages that were not sent.
 
 ## License
 

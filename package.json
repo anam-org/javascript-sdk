@@ -52,6 +52,7 @@
     "test:harness:input-audio-capture": "node test/inputAudioCaptureHarness.js",
     "test:harness:session-regions": "node test/sessionRegionsHarness.js",
     "test:harness:session-data-channel": "node test/sessionDataChannelHarness.js",
+    "test:harness:held-messages": "node test/heldMessagesHarness.js",
     "test:harness:talk-stream-delivery": "node --expose-gc test/talkStreamDeliveryHarness.js",
     "test:harness:heartbeat-monitor": "node test/heartbeatMonitorHarness.js",
     "test:harness:heartbeat-stats": "node test/heartbeatStatsHarness.js",

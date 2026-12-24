@@ -560,7 +560,8 @@ export default class AnamClient {
   }
 
   /**
-   * Send a raw data message through the WebRTC data channel.
+   * Send a raw data message through the WebRTC data channel. A message sent
+   * before the channel opens is held and sent when it does.
    * @param message - The message string to send through the data channel
    * @throws Error if session is not started
    */
@@ -655,10 +656,14 @@ export default class AnamClient {
    * Omit timing to apply the cue immediately. `inSeconds` delays from now;
    * `atSeconds` targets an absolute offset from the start of persona speech.
    *
+   * A cue sent before the data channel opens is held and sent when it does. It
+   * is dropped if it has waited over 5 seconds, or if an interrupt means it could
+   * be applied to the wrong reply.
+   *
    * @param tag - Runtime performance cue understood by the engine.
    * @param options - Optional mutually exclusive cue timing.
-   * @throws Error if not currently streaming, if the data channel is not open,
-   * or if the cue is invalid
+   * @throws Error if not currently streaming, if the data channel has
+   * closed, or if the cue is invalid
    */
   public sendDirectorNoteCue(
     tag: DirectorNoteCueTag,
