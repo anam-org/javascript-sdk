@@ -126,7 +126,7 @@ You can start a talk stream as soon as `streamToVideoElement()` resolves. Chunks
 
 ### Delivery failures
 
-Talk-stream chunks travel over the session's signalling connection. On engines that answer heartbeats (see [older engines](#older-engines) below), the SDK checks that connection with heartbeats, and the answer to a heartbeat sent after a chunk confirms the chunk arrived. The SDK does not resend chunks. If a chunk can't be sent because the connection has dropped or stopped answering, or it isn't confirmed within about 3 seconds, the stream stops accepting chunks, `stream.getState()` returns `TalkMessageStreamState.DELIVERY_FAILED`, and the client emits `MESSAGE_DELIVERY_FAILED` with the stream's correlation id. The SDK reconnects on its own if the connection drops, or if it makes no progress for about 8 seconds: nothing answered, and no backlog shrinking in the browser. A connection that is only slow is kept. Deciding what to do with the answer is up to you. One option is to fall back to `talk()` with the full text:
+Talk-stream chunks travel over the session's signalling connection. On engines that answer heartbeats (see [older engines](#older-engines) below), the SDK checks that connection with heartbeats, and the answer to a heartbeat sent after a chunk confirms the chunk arrived. The SDK does not resend chunks. If a chunk can't be sent because the connection has dropped or stopped answering, or it isn't confirmed within about 3 seconds, the stream stops accepting chunks, `stream.getState()` returns `TalkMessageStreamState.DELIVERY_FAILED`, and the client emits `MESSAGE_DELIVERY_FAILED` with the stream's correlation id. The SDK reconnects on its own if the connection drops, or if it makes no progress for about 5 seconds: nothing answered, and no backlog shrinking in the browser. A connection that is only slow is kept. Deciding what to do with the answer is up to you. One option is to fall back to `talk()` with the full text:
 
 ```typescript
 import { AnamEvent } from '@anam-ai/js-sdk';
@@ -182,7 +182,7 @@ Confirming chunks needs an engine that answers heartbeats. Engines that do say s
 
 - A chunk is sent after the connection has closed for good.
 - A chunk is queued before the connection first opens, and it never opens.
-- A chunk is sent before the session is ready, and the session takes more than about 3 seconds to become ready. Until then the SDK can't tell an older engine from one that has stopped answering, so it fails the stream, and reconnects if the session still isn't ready after about 8 seconds. Waiting for `AnamEvent.SESSION_READY` before the first chunk avoids this.
+- A chunk is sent before the session is ready, and the session takes more than about 3 seconds to become ready. Until then the SDK can't tell an older engine from one that has stopped answering, so it fails the stream, and reconnects if the session still isn't ready after about 5 seconds. Waiting for `AnamEvent.SESSION_READY` before the first chunk avoids this.
 
 ### Speech across a tool call
 

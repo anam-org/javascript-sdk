@@ -4,7 +4,7 @@ export const HEARTBEAT_ACK_TIMEOUT_MS = 3000;
 // this long: no answer, and no backlog shrinking in the browser. Replacing a
 // socket that is only slow loses what is in flight, because the engine closes the old
 // socket when the new one connects, and the new one uses the same slow path.
-export const HEARTBEAT_DEAD_SOCKET_MS = 8000;
+export const HEARTBEAT_DEAD_SOCKET_MS = 5000;
 // The longest a shrinking backlog can keep a socket that answers nothing. Leaving the
 // browser is not proof of delivery: the operating system accepts data for a dead
 // connection too, until its own buffers fill.
@@ -13,8 +13,9 @@ export const HEARTBEAT_MAX_SILENCE_MS = 30000;
 export const HEARTBEAT_QUEUE_POLL_MS = 1000;
 // A heartbeat is written after this many bytes of audio, so a long burst is answered
 // piece by piece. Without them, audio queued beyond the browser, such as in a proxy,
-// would show no progress until all of it had arrived.
-export const HEARTBEAT_AUDIO_PROBE_BYTES = 64 * 1024;
+// would show no progress until all of it had arrived. Small enough that a path well
+// below the rate of speech still answers within HEARTBEAT_DEAD_SOCKET_MS.
+export const HEARTBEAT_AUDIO_PROBE_BYTES = 32 * 1024;
 // An unanswered heartbeat older than this makes the socket suspect: new talk-stream
 // chunks fail instead of being written into it. A healthy answer takes well under 1s.
 export const HEARTBEAT_SUSPECT_MS = 1500;

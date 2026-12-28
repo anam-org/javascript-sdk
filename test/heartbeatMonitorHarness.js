@@ -137,12 +137,12 @@ function testLateAnswerKeepsTheSocket() {
 
 function testSteadySlowAnswersNeverTimeOut() {
   const { monitor, sent, timeouts } = setup();
-  // Each answer takes 5s, longer than the chunk timeout, with one always in flight.
+  // Each answer takes 4s, longer than the chunk timeout, with one always in flight.
   for (let second = 0; second < 60; second += 1) {
     monitor.beat();
     mock.timers.tick(1000);
-    if (second >= 4) {
-      monitor.onAck(sent[second - 4]);
+    if (second >= 3) {
+      monitor.onAck(sent[second - 3]);
     }
   }
   assert.deepEqual(timeouts, []);
@@ -307,9 +307,9 @@ function testAnswersDuringABurstKeepTheSocket() {
     monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES);
   }
   assert.equal(sent.length, 6);
-  // All written at once, but the last answer takes 30s to come back.
+  // All written at once, but the last answer takes 24s to come back.
   for (const seq of sent) {
-    mock.timers.tick(5000);
+    mock.timers.tick(4000);
     monitor.onAck(seq);
   }
   mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS * 2);
@@ -320,7 +320,7 @@ function testBurstThatStopsBeingAnsweredTimesOut() {
   const { monitor, timeouts } = setup();
   monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES);
   monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES);
-  mock.timers.tick(5000);
+  mock.timers.tick(4000);
   monitor.onAck(0);
   mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - 1);
   assert.deepEqual(timeouts, []);

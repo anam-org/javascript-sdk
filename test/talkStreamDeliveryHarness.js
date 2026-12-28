@@ -352,14 +352,14 @@ async function testSlowSocketIsKeptAndAgentAudioFlows() {
   const socket = currentSocket();
   await stream.streamMessageChunk('slow', true);
   mock.timers.tick(0);
-  // The answer takes 5s, as on a congested path. The talk stream is reported, but
+  // The answer takes 4s, as on a congested path. The talk stream is reported, but
   // the socket and the agent audio being written to it are left alone.
-  for (let second = 0; second < 5; second += 1) {
+  for (let second = 0; second < 4; second += 1) {
     signalling.sendAgentAudioInput({ sequenceNumber: second });
     mock.timers.tick(1000);
   }
   assert.deepEqual(log, [['failed', 'corr-1']]);
-  // Every answer comes 5s late, the ones to the audio's own heartbeats included.
+  // Every answer comes 4s late, the ones to the audio's own heartbeats included.
   for (const seq of heartbeatSeqs()) {
     answer(seq);
     mock.timers.tick(1000);
@@ -371,7 +371,7 @@ async function testSlowSocketIsKeptAndAgentAudioFlows() {
     socket.sent
       .filter((m) => m.actionType === 'agentaudioinput')
       .map((m) => m.payload.sequenceNumber),
-    [0, 1, 2, 3, 4],
+    [0, 1, 2, 3],
   );
 }
 
