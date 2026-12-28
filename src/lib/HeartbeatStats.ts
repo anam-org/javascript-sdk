@@ -18,8 +18,9 @@ const percentile = (sorted: number[], p: number): number =>
 /**
  * Collects heartbeat answer round trips and delivery outcomes for a session and
  * reports them as one client_heartbeat metric per flush, every few minutes and when
- * signalling stops. The data is for tuning HEARTBEAT_ACK_TIMEOUT_MS and
- * HEARTBEAT_SUSPECT_MS.
+ * signalling stops. The data is for tuning HEARTBEAT_ACK_TIMEOUT_MS,
+ * HEARTBEAT_DEAD_SOCKET_MS and HEARTBEAT_SUSPECT_MS. Round trips measured while agent
+ * audio is being sent include the time the heartbeat waits behind that audio.
  *
  * A window is always reported if it had a slow answer, a heartbeat timeout, a
  * refused chunk or a failed stream. Healthy windows are reported only from a
@@ -71,7 +72,8 @@ export class HeartbeatStats {
     this.roundTripsMs.push(ms);
   }
 
-  // A heartbeat went unanswered, so the socket was replaced or signalling closed.
+  // The socket made no progress for HEARTBEAT_DEAD_SOCKET_MS, so it was replaced or
+  // signalling closed.
   public recordHeartbeatTimeout(): void {
     this.heartbeatTimeouts++;
   }

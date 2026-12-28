@@ -64,6 +64,8 @@ export class SignallingClient {
   private heartbeatStats: HeartbeatStats;
   private heartbeat = new HeartbeatMonitor({
     sendHeartbeat: (seq) => this.sendHeartbeat(seq),
+    // Some WebSocket implementations, such as React Native's, do not report it.
+    queuedBytes: () => this.socket?.bufferedAmount ?? 0,
     onAckTimeout: (failedChunks) => this.onHeartbeatAckTimeout(failedChunks),
     onDeliveryFailed: (correlationId) =>
       this.onTalkStreamDeliveryFailed(correlationId),
@@ -293,11 +295,12 @@ export class SignallingClient {
   // reports OPEN and accepts writes that never arrive. That is why talk-stream
   // chunks are also tracked until a heartbeat answer confirms them.
   private sendIfOpen(message: SignalMessage): boolean {
-    if (this.socket?.readyState !== WebSocket.OPEN) {
+    const socket = this.socket;
+    if (socket?.readyState !== WebSocket.OPEN) {
       return false;
     }
     try {
-      this.socket.send(JSON.stringify(message));
+      this.writeTo(socket, message);
     } catch (error) {
       console.error(
         'SignallingClient - sendIfOpen: error sending message',
@@ -306,6 +309,18 @@ export class SignallingClient {
       return false;
     }
     return true;
+  }
+
+  private writeTo(socket: WebSocket, message: SignalMessage): void {
+    const data = JSON.stringify(message);
+    this.heartbeat.aroundWrite(() => socket.send(data));
+    if (
+      message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT ||
+      message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT_END
+    ) {
+      // Audio is base64, so its length in characters is its length in bytes.
+      this.heartbeat.onAudioSent(data.length);
+    }
   }
 
   public async sendTalkMessage(payload: TalkMessageStreamPayload) {
@@ -555,7 +570,7 @@ export class SignallingClient {
     if (this.sendingBuffer.length > 0) {
       this.sendingBuffer.forEach((message: SignalMessage) => {
         if (this.socket?.readyState === WebSocket.OPEN) {
-          this.socket.send(JSON.stringify(message));
+          this.writeTo(this.socket, message);
           if (message.actionType === SignalMessageAction.TALK_STREAM_INPUT) {
             this.heartbeat.trackChunk(
               (message.payload as TalkMessageStreamPayload).correlationId,
@@ -596,8 +611,8 @@ export class SignallingClient {
   }
 
   private onHeartbeatAckTimeout(failedChunks: boolean) {
-    // Before sessionready the engine may be an older one that never answers, so a
-    // missing answer only justifies a new socket when chunks were waiting on it.
+    // Before sessionready the engine may be an older one that never answers, so
+    // missing answers only justify a new socket when chunks failed for want of one.
     if (this.engineSendsHeartbeatAcks === undefined && !failedChunks) {
       return;
     }
@@ -619,7 +634,7 @@ export class SignallingClient {
       return;
     }
     console.warn(
-      'SignallingClient - heartbeat was not answered; replacing signalling socket',
+      'SignallingClient - signalling socket is making no progress; replacing it',
     );
     this.unansweredHeartbeatReplacements += 1;
     this.heartbeatReconnectInProgress = true;
