@@ -34,14 +34,17 @@
       }
     ],
     "liveSwitch": {
+      "history": "shared",
       "roles": [
         {
           "name": "nurse",
+          "openingLine": "Hello again, it's Ana. Shall we find you a day?",
           "systemPrompt": "You are Ana, a calm nurse at a clinic. Book a visit when the caller names a day. Keep every reply under two sentences.",
           "toolNames": ["book_visit"]
         },
         {
           "name": "patient",
+          "openingLine": "Hi. It's my knee, it's been sore for a week.",
           "avatarId": "PATIENT_AVATAR_ID",
           "voiceId": "PATIENT_CARTESIA_VOICE_ID",
           "systemPrompt": "You are Tom, a patient with a sore knee. Point to where it hurts when asked. You can't book visits. Keep every reply under two sentences.",
