@@ -800,6 +800,49 @@ async function testStopFromFailureListenerPreventsReconnect() {
   assert.equal(FakeWebSocket.instances.length, 1);
 }
 
+async function testStopFromFailureListenerSilencesConnectionClosed() {
+  // On failing chunks that were never sent.
+  const unopened = unopenedSignalling({ maxWsReconnectionAttempts: 1 });
+  unopened.signalling.publicEventEmitter.addListener(
+    AnamEvent.MESSAGE_DELIVERY_FAILED,
+    () => unopened.signalling.stop(),
+  );
+  await unopened.stream.streamMessageChunk('early', false);
+  currentSocket().drop();
+  await flushPromises();
+  mock.timers.tick(100);
+  currentSocket().drop();
+  await flushPromises();
+  assert.deepEqual(unopened.log, [['failed', 'corr-1']]);
+
+  // On a socket that breaks as it opens.
+  const broken = unopenedSignalling();
+  broken.signalling.publicEventEmitter.addListener(
+    AnamEvent.MESSAGE_DELIVERY_FAILED,
+    () => broken.signalling.stop(),
+  );
+  await broken.stream.streamMessageChunk('early', false);
+  currentSocket().throwOnSend = true;
+  await reopen();
+  assert.deepEqual(broken.log, [['failed', 'corr-1']]);
+}
+
+async function testStopFromFailureListenerSilencesOtherStreams() {
+  const { signalling, stream, log, publicEmitter, registry } =
+    await connectedSignalling();
+  publicEmitter.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, () =>
+    signalling.stop(),
+  );
+  const other = new TalkMessageStream('corr-2', signalling);
+  registry.register(other);
+  await stream.streamMessageChunk('a', true);
+  await other.streamMessageChunk('b', true);
+  mock.timers.tick(0);
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.deepEqual(log, [['failed', 'corr-1']]);
+  assert.equal(FakeWebSocket.instances.length, 1);
+}
+
 async function testChunkAfterStopIsSilent() {
   const { signalling, stream, log } = await connectedSignalling();
   signalling.stop();
@@ -1000,6 +1043,8 @@ const signallingTests = [
   testTerminalCloseFailsPendingBeforeConnectionClosed,
   testIceRestartReconnectFailsUnconfirmedChunks,
   testStopFromFailureListenerPreventsReconnect,
+  testStopFromFailureListenerSilencesConnectionClosed,
+  testStopFromFailureListenerSilencesOtherStreams,
   testChunkAfterStopIsSilent,
   testChunkAfterTerminalCloseFails,
   testChunkAfterTerminalCloseFailsOnOlderEngine,

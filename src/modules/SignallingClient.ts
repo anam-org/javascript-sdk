@@ -405,6 +405,10 @@ export class SignallingClient {
       this.closeSocket();
       this.heartbeat.reset();
       this.failBufferedTalkChunks();
+      // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+      if (this.stopSignal) {
+        return;
+      }
       this.heartbeatStats.stop();
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
@@ -502,6 +506,10 @@ export class SignallingClient {
     this.heartbeatReconnectInProgress = false;
     this.permanentlyClosed = true;
     this.failBufferedTalkChunks();
+    // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+    if (this.stopSignal) {
+      return;
+    }
     this.heartbeatStats.stop();
     this.publicEventEmitter.emit(
       AnamEvent.CONNECTION_CLOSED,
@@ -627,6 +635,10 @@ export class SignallingClient {
   }
 
   private onTalkStreamDeliveryFailed(correlationId: string) {
+    // A listener for an earlier stream in the same batch may have stopped the session.
+    if (this.stopSignal) {
+      return;
+    }
     // The stream has failed, so its earlier chunks must not fail it again later.
     this.heartbeat.drop(correlationId);
     this.heartbeatStats.recordFailedStream();
