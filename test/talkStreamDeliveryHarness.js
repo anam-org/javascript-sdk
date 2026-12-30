@@ -1082,6 +1082,18 @@ async function testAudioSentOnReconnectIsProbed() {
   signalling.stop();
 }
 
+async function testEndOfAudioIsProbed() {
+  const { signalling } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  signalling.sendAgentAudioInputEnd();
+  mock.timers.tick(HEARTBEAT_AUDIO_PROBE_MS);
+  assert.deepEqual(
+    currentSocket().sent.map((m) => m.actionType),
+    ['agentaudioinputend', 'heartbeat'],
+  );
+  signalling.stop();
+}
+
 async function testFailedChunkKeepsSocketOnlyForAudio() {
   // A stream whose second chunk is refused: the first is still in flight, and must not
   // arrive after the app has fallen back.
@@ -1200,6 +1212,7 @@ const signallingTests = [
   testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket,
   testDeadSocketIsReplacedWhileAudioIsStreaming,
   testAudioSentOnReconnectIsProbed,
+  testEndOfAudioIsProbed,
   testFailedChunkKeepsSocketOnlyForAudio,
   testEarlierAudioDoesNotFailAChunkBeforeSessionReady,
   testClosingForGoodLeavesNoTimerAndFailsChunks,

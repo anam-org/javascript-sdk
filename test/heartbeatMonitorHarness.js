@@ -334,6 +334,19 @@ function testAudioIsNotProbedOnceDisabled() {
   assert.deepEqual(sent, []);
 }
 
+function testAudioGivesAFailedChunksSocketLonger() {
+  const { monitor, timeouts, failed } = setup();
+  sendAudio(monitor);
+  monitor.trackChunk('a');
+  mock.timers.tick(HEARTBEAT_PROBE_COALESCE_MS);
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
+  // Replacing the socket now would lose the audio.
+  assert.deepEqual(failed, ['a']);
+  assert.deepEqual(timeouts, []);
+  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.deepEqual(timeouts, [true]);
+}
+
 function testDeliveredAudioNoLongerProtectsTheSocket() {
   const { monitor, sent, timeouts } = setup();
   sendAudio(monitor);
@@ -483,6 +496,7 @@ const tests = [
   testAnswersDuringABurstKeepTheSocket,
   testBurstThatStopsBeingAnsweredTimesOut,
   testAudioIsNotProbedOnceDisabled,
+  testAudioGivesAFailedChunksSocketLonger,
   testDeliveredAudioNoLongerProtectsTheSocket,
   testAKeptSocketGivesNewerChunksTheirFullTime,
   testLateAnswerOnAKeptSocketStillConfirmsAudio,
