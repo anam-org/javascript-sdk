@@ -444,7 +444,7 @@ function unopenedSignalling({ maxWsReconnectionAttempts } = {}) {
   const stream = new TalkMessageStream('corr-1', signalling);
   registry.register(stream);
   signalling.connect();
-  return { signalling, stream, log };
+  return { signalling, stream, log, publicEmitter };
 }
 
 async function testChunkBeforeFirstOpenIsSentOnOpen() {
@@ -803,9 +803,8 @@ async function testStopFromFailureListenerPreventsReconnect() {
 async function testStopFromFailureListenerSilencesConnectionClosed() {
   // On failing chunks that were never sent.
   const unopened = unopenedSignalling({ maxWsReconnectionAttempts: 1 });
-  unopened.signalling.publicEventEmitter.addListener(
-    AnamEvent.MESSAGE_DELIVERY_FAILED,
-    () => unopened.signalling.stop(),
+  unopened.publicEmitter.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, () =>
+    unopened.signalling.stop(),
   );
   await unopened.stream.streamMessageChunk('early', false);
   currentSocket().drop();
@@ -817,9 +816,8 @@ async function testStopFromFailureListenerSilencesConnectionClosed() {
 
   // On a socket that breaks as it opens.
   const broken = unopenedSignalling();
-  broken.signalling.publicEventEmitter.addListener(
-    AnamEvent.MESSAGE_DELIVERY_FAILED,
-    () => broken.signalling.stop(),
+  broken.publicEmitter.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, () =>
+    broken.signalling.stop(),
   );
   await broken.stream.streamMessageChunk('early', false);
   currentSocket().throwOnSend = true;
