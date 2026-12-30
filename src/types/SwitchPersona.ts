@@ -8,18 +8,15 @@ export interface SwitchPersonaOptions {
   role?: string;
   /** The avatar to show. Not together with `role`. */
   avatarId?: string;
-  /** The voice to speak with, from the next sentence. Not together with `role`. */
+  /** The voice to speak with, from the next reply. Not together with `role`. */
   voiceId?: string;
   /** Length of the crossfade between faces, 0 (a cut) to 2000. Default 300. */
   transitionMs?: number;
-  /**
-   * How long to wait for the confirmation. Default 10 seconds, or 60 with a
-   * `voiceId`, because a voice changes when the current reply ends.
-   */
+  /** How long to wait for the confirmation. Default 15 seconds. */
   timeoutMs?: number;
 }
 
-/** What Anam confirmed. Holds the fields the call asked for. */
+/** What is live now, as Anam confirmed it. A role comes with its avatar and voice. */
 export type SwitchPersonaResult = Pick<
   SwitchPersonaOptions,
   'role' | 'avatarId' | 'voiceId'
