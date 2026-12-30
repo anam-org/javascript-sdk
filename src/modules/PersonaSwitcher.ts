@@ -1,6 +1,5 @@
 import {
   AnamEvent,
-  ConnectionClosedCode,
   PersonaConfigUpdateAppliedEvent,
   SwitchPersonaOptions,
   SwitchPersonaResult,
@@ -8,33 +7,31 @@ import {
 import type { PublicEventEmitter } from './PublicEventEmitter';
 
 const MAX_TRANSITION_MS = 2000;
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_VOICE_TIMEOUT_MS = 60_000;
-// How Anam starts the warning for an update it refused or could not apply.
+const DEFAULT_TIMEOUT_MS = 15_000;
+// How Anam starts the warning for a switch it refused or could not make.
 const REJECTED_PREFIX = 'Persona config update rejected: ';
+// The refusal names what was asked for first: `could not switch to 'patient': …`
+// from the engine, `role "doctor" is not in this session's …` for a bad name.
+const QUOTED = /['"](.*?)['"]/;
 
 const FIELDS = ['role', 'avatarId', 'voiceId'] as const;
-type Field = (typeof FIELDS)[number];
-
-// Most refusals name the value: `could not switch avatar to 'x'` when the
-// engine tried, `avatarId "x" is not in this session's …` when it is not listed.
-const NAMED_VALUE =
-  /(avatarId|voiceId|role|avatar|voice)(?: to)? ['"](.*?)['"]/;
 
 interface PendingSwitch {
-  wanted: Map<Field, string>;
+  wanted: SwitchPersonaResult;
+  message: string;
   resolve: (result: SwitchPersonaResult) => void;
   reject: (error: Error) => void;
-  result: SwitchPersonaResult;
   timer: ReturnType<typeof setTimeout>;
 }
 
 /**
- * Sends live switches and matches them with their confirmations. Anam confirms
- * each field on its own, in the order the switches were sent, and may skip to
- * the latest of several sent close together.
+ * Sends live switches one at a time, so that each answer belongs to one of them.
+ * Anam makes a switch whole or not at all, and answers once: with everything
+ * that is live now, or a refusal. A switch still waiting to be sent gives way to
+ * a later one that would undo it.
  */
 export class PersonaSwitcher {
+  /** The first has been sent; the rest wait for its answer. */
   private pending: PendingSwitch[] = [];
 
   constructor(
@@ -48,10 +45,8 @@ export class PersonaSwitcher {
     events.addListener(AnamEvent.SERVER_WARNING, (message: string) =>
       this.onWarning(message),
     );
-    events.addListener(
-      AnamEvent.CONNECTION_CLOSED,
-      (_reason: ConnectionClosedCode) =>
-        this.rejectAll('the session ended before the switch was confirmed'),
+    events.addListener(AnamEvent.CONNECTION_CLOSED, () =>
+      this.rejectAll('the session ended before the switch was confirmed'),
     );
   }
 
@@ -60,69 +55,67 @@ export class PersonaSwitcher {
     if (problem) return Promise.reject(switchError(problem));
 
     const { role, avatarId, voiceId, transitionMs } = options;
-    const wanted = new Map<Field, string>();
-    for (const field of FIELDS) {
-      const value = options[field];
-      if (value !== undefined) wanted.set(field, value);
-    }
+    const wanted = { role, avatarId, voiceId };
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
     return new Promise((resolve, reject) => {
-      const timeoutMs =
-        options.timeoutMs ??
-        (voiceId === undefined ? DEFAULT_TIMEOUT_MS : DEFAULT_VOICE_TIMEOUT_MS);
       const pending: PendingSwitch = {
         wanted,
+        message: JSON.stringify({
+          message_type: 'persona_config',
+          data: { ...wanted, avatarTransitionMs: transitionMs },
+        }),
         resolve,
         reject,
-        result: {},
         timer: setTimeout(
           () => this.fail(pending, `no confirmation after ${timeoutMs} ms`),
           timeoutMs,
         ),
       };
-      // Waiting before it is sent, so a confirmation can't arrive unnoticed.
       this.pending.push(pending);
-      let sent = false;
-      try {
-        sent = this.send(
-          JSON.stringify({
-            message_type: 'persona_config',
-            data: { role, avatarId, voiceId, avatarTransitionMs: transitionMs },
-          }),
-        );
-      } catch {
-        // A data channel that is closing throws. Same outcome: not sent.
+      for (const waiting of this.pending.slice(1, -1)) {
+        if (replaces(wanted, waiting.wanted)) {
+          this.fail(waiting, 'a later switch replaced it');
+        }
       }
-      if (!sent) this.fail(pending, 'the data channel is not open');
+      if (this.pending[0] === pending) this.sendFirst();
     });
   }
 
   public rejectAll(reason: string): void {
-    for (const pending of [...this.pending]) this.fail(pending, reason);
+    const pending = this.pending;
+    // Emptied first, so that settling one doesn't send the next.
+    this.pending = [];
+    for (const each of pending) this.fail(each, reason);
+  }
+
+  private sendFirst(): void {
+    const first = this.pending[0];
+    if (!first) return;
+    let sent = false;
+    try {
+      sent = this.send(first.message);
+    } catch {
+      // A data channel that is closing throws. Same outcome: not sent.
+    }
+    if (!sent) this.fail(first, 'the data channel is not open');
   }
 
   private onApplied({ changedFields }: PersonaConfigUpdateAppliedEvent): void {
+    const live: SwitchPersonaResult = {};
     for (const field of FIELDS) {
-      const live = changedFields[field]?.after;
-      if (live === undefined) continue;
-      const waiting = this.pending.filter(({ wanted }) => wanted.has(field));
-      // One confirmation can answer several switches sent close together, so
-      // it settles everything up to the last one that asked for this value.
-      const last = waiting
-        .map(({ wanted }) => wanted.get(field))
-        .lastIndexOf(live as string);
-      for (const pending of waiting.slice(0, last + 1)) {
-        if (pending.wanted.get(field) !== live) {
-          this.fail(pending, 'a later switch replaced it');
-          continue;
-        }
-        pending.result[field] = live as string;
-        pending.wanted.delete(field);
-        if (pending.wanted.size === 0) {
-          this.settle(pending);
-          pending.resolve(pending.result);
-        }
-      }
+      const value = changedFields[field]?.after;
+      if (typeof value === 'string') live[field] = value;
+    }
+    const first = this.pending[0];
+    if (
+      first &&
+      FIELDS.every(
+        (field) => (first.wanted[field] ?? live[field]) === live[field],
+      )
+    ) {
+      first.resolve(live);
+      this.settle(first);
     }
   }
 
@@ -131,34 +124,43 @@ export class PersonaSwitcher {
       return;
     }
     const reason = message.slice(REJECTED_PREFIX.length);
-    const named = NAMED_VALUE.exec(reason);
-    if (named) {
-      const [, word, value] = named;
-      const field = (
-        word === 'avatar' || word === 'voice' ? `${word}Id` : word
-      ) as Field;
-      // A value nobody is waiting for: a role's own avatar, or an update the
-      // app sent itself.
-      const pending = this.pending.find(
-        ({ wanted }) => wanted.get(field) === value,
-      );
-      if (pending) this.fail(pending, reason);
-      return;
+    const named = QUOTED.exec(reason)?.[1];
+    const first = this.pending[0];
+    // Another name belongs to an update the app sent itself.
+    if (
+      first &&
+      (named === undefined ||
+        FIELDS.some((field) => first.wanted[field] === named))
+    ) {
+      this.fail(first, reason);
     }
-    // It names no value, so take it as the answer to the latest switch.
-    const latest = this.pending[this.pending.length - 1];
-    if (latest) this.fail(latest, reason);
   }
 
   private fail(pending: PendingSwitch, reason: string): void {
-    this.settle(pending);
     pending.reject(switchError(reason));
+    this.settle(pending);
   }
 
+  /** Forgets a switch that has its answer, and sends the next. */
   private settle(pending: PendingSwitch): void {
     clearTimeout(pending.timer);
+    const wasSent = this.pending[0] === pending;
     this.pending = this.pending.filter((other) => other !== pending);
+    if (wasSent) this.sendFirst();
   }
+}
+
+/** Whether `later` leaves nothing of `earlier`. A role sets all three. */
+function replaces(
+  later: SwitchPersonaResult,
+  earlier: SwitchPersonaResult,
+): boolean {
+  return (
+    later.role !== undefined ||
+    FIELDS.every(
+      (field) => earlier[field] === undefined || later[field] !== undefined,
+    )
+  );
 }
 
 function switchError(reason: string): Error {

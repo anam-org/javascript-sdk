@@ -150,7 +150,9 @@ anamClient.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, (failure) => {
   if (answer.complete) anamClient.talk(answer.text).catch(console.error);
 });
 
-async function speak(llmChunks: AsyncIterable<{ text: string; isLast: boolean }>) {
+async function speak(
+  llmChunks: AsyncIterable<{ text: string; isLast: boolean }>,
+) {
   const stream = anamClient.createTalkMessageStream();
   const answer: Answer = {
     correlationId: stream.getCorrelationId(),
@@ -163,7 +165,8 @@ async function speak(llmChunks: AsyncIterable<{ text: string; isLast: boolean }>
     answer.text += chunk.text;
     // A failed or interrupted stream rejects further chunks, so keep collecting the
     // answer instead. This also covers a stale answer, whose failure the listener ignores.
-    if (stream.isActive()) await stream.streamMessageChunk(chunk.text, chunk.isLast);
+    if (stream.isActive())
+      await stream.streamMessageChunk(chunk.text, chunk.isLast);
   }
   answer.complete = true;
   if (answer.failed && latest === answer) await anamClient.talk(answer.text);
@@ -191,8 +194,7 @@ A talk stream can stay open while your application runs a tool. Give the speech 
 > [!NOTE]
 > Utterance ids need a Cara 4 avatar. Cara 3 avatars run an older engine that drops the field silently: the text is still spoken, but as one utterance, and persona message events carry no `utteranceId`. Nothing errors or warns, so check whether ids come back rather than waiting for a failure.
 
-> [!IMPORTANT]
-> `utteranceId` marks the start of an utterance, not an individual text chunk. Set it on the first chunk, then omit it from the remaining chunks in that utterance. Set a new id only when the next utterance begins.
+> [!IMPORTANT] > `utteranceId` marks the start of an utterance, not an individual text chunk. Set it on the first chunk, then omit it from the remaining chunks in that utterance. Set a new id only when the next utterance begins.
 
 ```typescript
 const stream = anamClient.createTalkMessageStream();
@@ -271,20 +273,30 @@ List everything the session may switch to when your server makes the session tok
   "roles": [
     // The call starts in the first role.
     { "name": "nurse", "systemPrompt": "You are a nurse…", "toolNames": ["book_visit"] },
-    { "name": "patient", "avatarId": "…", "voiceId": "…", "systemPrompt": "You are a patient…", "toolNames": [] }
-  ]
+    {
+      "name": "patient",
+      "avatarId": "…",
+      "voiceId": "…",
+      "systemPrompt": "You are a patient…",
+      "openingLine": "Hello, I'm Tom.", // optional
+      "toolNames": []
+    }
+  ],
+  "history": "shared" // or "fresh": a new role knows nothing of the call so far
 }
 ```
 
+Every avatar and voice is loaded before the call starts. If one can't be used, the call ends at once with a `CONNECTION_CLOSED` message that names it.
+
 ```typescript
-// The face dissolves over 300 ms. The prompt, tools and voice change from the next reply.
+// The reply under way stops at the end of a word, the face dissolves over 300 ms, and the patient takes over.
 await anamClient.switchPersona({ role: 'patient', transitionMs: 300 });
 
 // Or switch a face or a voice on its own, from liveSwitch.avatarIds and liveSwitch.voiceIds.
 await anamClient.switchPersona({ avatarId: '…', transitionMs: 0 });
 ```
 
-The promise resolves when Anam confirms the switch and rejects if it's refused. Anyone in the call can switch to any listed role from their browser, so only list roles that are safe for that person.
+A switch is all or nothing: the promise resolves when the face, voice, prompt and tools have all changed, and rejects with the call as it was. Switches are made one at a time: one that is still waiting gives way to a later one that would undo it, and its promise rejects. Anyone in the call can switch to any listed role from their browser, so only list roles that are safe for that person.
 
 ### Sending Director Note cues mid-session
 

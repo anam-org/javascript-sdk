@@ -737,14 +737,14 @@ export default class AnamClient {
    * `personaConfig.liveSwitch`. Your organization needs live switching turned
    * on, and the session must be on a Cara 4 avatar.
    *
-   * Resolves when Anam confirms every field asked for. A face is confirmed
-   * just before it appears. A voice is confirmed when the current reply ends
-   * and is used from the next sentence. A `role` is confirmed as soon as its
-   * prompt and tools are live; its avatar and voice follow, each with its own
-   * PERSONA_CONFIG_UPDATE_APPLIED event, or a SERVER_WARNING if one fails.
+   * A switch is all or nothing. A `role` changes the face, voice, prompt and
+   * tools together: the reply under way stops at the end of a word, and the new
+   * role says its `openingLine`, answers a caller who is still waiting, or
+   * listens. A face on its own changes at once, and a voice from the next reply.
    *
-   * Rejects when Anam refuses the switch, a later switch replaces it, the
-   * session ends, or no confirmation arrives in time.
+   * Resolves once, with what is live now, just before the new face appears.
+   * Rejects, with the call as it was, when Anam refuses the switch, a later one
+   * replaces it, the session ends, or no answer arrives in time.
    *
    * Anyone in the call can switch to any listed role from their browser, so
    * don't use roles to protect tools or information.

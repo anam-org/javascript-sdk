@@ -45,7 +45,7 @@ const state = async (promise) => {
 };
 
 const tests = {
-  async 'sends one message and resolves when every field is confirmed'() {
+  async 'sends one message and resolves on one confirmation'() {
     const { switcher, sent, apply } = setUp();
     const switched = switcher.switch({
       avatarId: 'patient',
@@ -58,33 +58,45 @@ const tests = {
         data: { avatarId: 'patient', voiceId: 'low', avatarTransitionMs: 0 },
       },
     ]);
-    apply({ avatarId: 'patient' });
-    assert.equal(await state(switched), 'waiting');
-    apply({ voiceId: 'low' });
+    apply({ avatarId: 'patient', voiceId: 'low' });
     assert.deepEqual(await switched, { avatarId: 'patient', voiceId: 'low' });
   },
 
-  async 'resolves a role on its own confirmation'() {
+  async 'resolves a role with the avatar and voice it brought'() {
     const { switcher, sent, apply } = setUp();
     const switched = switcher.switch({ role: 'patient' });
     assert.deepEqual(sent[0].data, { role: 'patient' });
-    apply({ avatarId: 'patient-face' });
-    assert.equal(await state(switched), 'waiting');
-    apply({ role: 'patient' });
-    assert.deepEqual(await switched, { role: 'patient' });
+    const live = { role: 'patient', avatarId: 'tom', voiceId: 'low' };
+    apply(live);
+    assert.deepEqual(await switched, live);
   },
 
-  async 'rejects a switch that a later one overtook'() {
-    const { switcher, apply } = setUp();
-    const first = switcher.switch({ avatarId: 'a' });
-    const second = switcher.switch({ avatarId: 'b' });
-    const voice = switcher.switch({ voiceId: 'low' });
+  async 'sends one at a time, and drops a waiting switch that a later one undoes'() {
+    const { switcher, sent, apply } = setUp();
+    const first = switcher.switch({ role: 'nurse' });
+    const second = switcher.switch({ role: 'patient' });
+    const third = switcher.switch({ role: 'doctor' });
+    assert.equal(sent.length, 1);
+    await assert.rejects(second, /a later switch replaced it/);
+    apply({ role: 'nurse' });
+    assert.equal((await first).role, 'nurse');
+    assert.deepEqual(sent[1].data, { role: 'doctor' });
+    apply({ role: 'doctor' });
+    assert.equal((await third).role, 'doctor');
+  },
+
+  async 'keeps a face and a voice that were asked for one after the other'() {
+    const { switcher, sent, apply } = setUp();
+    const switches = [
+      { avatarId: 'a' },
+      { avatarId: 'b' },
+      { voiceId: 'low' },
+    ].map((options) => switcher.switch(options));
+    apply({ avatarId: 'a' });
     apply({ avatarId: 'b' });
-    await assert.rejects(first, /a later switch replaced it/);
-    assert.deepEqual(await second, { avatarId: 'b' });
-    assert.equal(await state(voice), 'waiting');
     apply({ voiceId: 'low' });
-    await voice;
+    await Promise.all(switches);
+    assert.equal(sent.length, 3);
   },
 
   async 'keeps a later switch waiting for its own confirmation'() {
@@ -93,6 +105,8 @@ const tests = {
     const second = switcher.switch({ avatarId: 'b' });
     apply({ avatarId: 'a' });
     await first;
+    // Late news of a switch that is no longer waiting.
+    apply({ avatarId: 'a' });
     assert.equal(await state(second), 'waiting');
     apply({ avatarId: 'b' });
     await second;
@@ -100,31 +114,51 @@ const tests = {
 
   async 'rejects the switch a warning names, and no other'() {
     const { switcher, apply, warn } = setUp();
-    const face = switcher.switch({ avatarId: 'a' });
+    const role = switcher.switch({ role: 'patient' });
     const voice = switcher.switch({ voiceId: 'low' });
     warn('Something else went wrong');
-    assert.equal(await state(face), 'waiting');
+    assert.equal(await state(role), 'waiting');
     warn(
-      "Persona config update rejected: could not switch avatar to 'a': the avatar could not be loaded or shown",
+      "Persona config update rejected: could not switch to 'patient': the face took too long to change",
     );
-    await assert.rejects(face, /could not switch avatar to 'a'/);
-    assert.equal(await state(voice), 'waiting');
-    // A role's avatar failing after the role was confirmed belongs to nobody.
-    warn("Persona config update rejected: could not switch avatar to 'x': no");
+    await assert.rejects(role, /could not switch to 'patient'/);
     assert.equal(await state(voice), 'waiting');
     apply({ voiceId: 'low' });
     await voice;
   },
 
-  async 'settles every repeat of a switch that was merged into one'() {
-    const { switcher, apply } = setUp();
+  async 'answers a switch away and back once each'() {
+    const { switcher, sent, apply } = setUp();
     const [first, between, last] = ['a', 'b', 'a'].map((avatarId) =>
       switcher.switch({ avatarId }),
     );
     apply({ avatarId: 'a' });
     assert.deepEqual(await first, { avatarId: 'a' });
     await assert.rejects(between, /a later switch replaced it/);
+    assert.equal(await state(last), 'waiting');
+    apply({ avatarId: 'a' });
     assert.deepEqual(await last, { avatarId: 'a' });
+    assert.equal(sent.length, 2);
+  },
+
+  async 'sends the next switch when one runs out of time'() {
+    const { switcher, sent, apply } = setUp();
+    const first = switcher.switch({ avatarId: 'a', timeoutMs: 5 });
+    const second = switcher.switch({ avatarId: 'b' });
+    await assert.rejects(first, /no confirmation after 5 ms/);
+    assert.equal(sent.length, 2);
+    apply({ avatarId: 'b' });
+    await second;
+  },
+
+  async 'sends nothing more once the session has ended'() {
+    const { switcher, events, sent } = setUp();
+    const switches = ['a', 'b'].map((role) => switcher.switch({ role }));
+    events.emit(AnamEvent.CONNECTION_CLOSED, ConnectionClosedCode.NORMAL);
+    for (const each of switches) {
+      await assert.rejects(each, /the session ended/);
+    }
+    assert.equal(sent.length, 1);
   },
 
   async 'gives a late refusal to the switch it names'() {
@@ -161,7 +195,7 @@ const tests = {
     assert.deepEqual(await retry, { avatarId: 'a' });
   },
 
-  async 'rejects the latest switch when a refusal names none'() {
+  async 'rejects the switch under way when a refusal names none'() {
     const { switcher, warn } = setUp();
     const switched = switcher.switch({ avatarId: 'a' });
     warn(
