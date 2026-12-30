@@ -72,8 +72,7 @@ export class HeartbeatStats {
     this.roundTripsMs.push(ms);
   }
 
-  // The socket made no progress for HEARTBEAT_DEAD_SOCKET_MS, so it was replaced or
-  // signalling closed.
+  // A heartbeat went unanswered, so the socket was replaced or signalling closed.
   public recordHeartbeatTimeout(): void {
     this.heartbeatTimeouts++;
   }

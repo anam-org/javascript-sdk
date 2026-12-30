@@ -126,7 +126,7 @@ You can start a talk stream as soon as `streamToVideoElement()` resolves. Chunks
 
 ### Delivery failures
 
-Talk-stream chunks travel over the session's signalling connection. On engines that answer heartbeats (see [older engines](#older-engines) below), the SDK checks that connection with heartbeats, and the answer to a heartbeat sent after a chunk confirms the chunk arrived. The SDK does not resend chunks. If a chunk can't be sent because the connection has dropped or stopped answering, or it isn't confirmed within about 3 seconds, the stream stops accepting chunks, `stream.getState()` returns `TalkMessageStreamState.DELIVERY_FAILED`, and the client emits `MESSAGE_DELIVERY_FAILED` with the stream's correlation id. The SDK reconnects on its own if the connection drops, or if it makes no progress for about 5 seconds: nothing answered, and no backlog shrinking in the browser. A connection that is only slow is kept. Deciding what to do with the answer is up to you. One option is to fall back to `talk()` with the full text:
+Talk-stream chunks travel over the session's signalling connection. On engines that answer heartbeats (see [older engines](#older-engines) below), the SDK checks that connection with heartbeats, and the answer to a heartbeat sent after a chunk confirms the chunk arrived. The SDK does not resend chunks. If a chunk can't be sent because the connection has dropped or stopped answering, or it isn't confirmed within about 3 seconds, the stream stops accepting chunks, `stream.getState()` returns `TalkMessageStreamState.DELIVERY_FAILED`, and the client emits `MESSAGE_DELIVERY_FAILED` with the stream's correlation id. The SDK reconnects on its own; deciding what to do with the answer is up to you. One option is to fall back to `talk()` with the full text:
 
 ```typescript
 import { AnamEvent } from '@anam-ai/js-sdk';
@@ -170,11 +170,11 @@ async function speak(llmChunks: AsyncIterable<{ text: string; isLast: boolean }>
 }
 ```
 
-A failure means the engine did not confirm the chunks, not that it never received them. Some of the answer may already have been spoken, and `talk()` repeats it. Once the client has received `TALK_STREAM_INTERRUPTED` for a stream, it does not emit `MESSAGE_DELIVERY_FAILED` for it. An interruption sent while the connection was down can be missed, though, so the fallback can still repeat an answer the user cut off. The reverse can also happen: the engine can deliver that interruption after the client reconnects, so `TALK_STREAM_INTERRUPTED` can arrive for a stream that has already failed, after your fallback has started.
+A failure means the engine did not confirm the chunks, not that it never received them. Some of the answer may already have been spoken, and `talk()` repeats it. If you also send audio through `createAgentAudioInputStream()`, the SDK can keep a slow connection open while that audio is on its way. A failed stream's text can then still arrive after the failure and interrupt your fallback. Once the client has received `TALK_STREAM_INTERRUPTED` for a stream, it does not emit `MESSAGE_DELIVERY_FAILED` for it. An interruption sent while the connection was down can be missed, though, so the fallback can still repeat an answer the user cut off. The reverse can also happen: the engine can deliver that interruption after the client reconnects, so `TALK_STREAM_INTERRUPTED` can arrive for a stream that has already failed, after your fallback has started.
 
 Ending the session is not a delivery failure. After `stopStreaming()`, or when the client emits `CONNECTION_CLOSED` because the server ended the session or the media connection failed, unconfirmed chunks are lost without `MESSAGE_DELIVERY_FAILED`, and chunks sent afterwards are dropped. Treat `CONNECTION_CLOSED` as the end of every open stream. The one exception is the signalling connection closing for good on its own: unconfirmed chunks then fail before `CONNECTION_CLOSED`.
 
-Only talk streams are confirmed. Audio sent through `createAgentAudioInputStream()` is not. On a slow connection the SDK keeps the connection open while that audio is still getting through, so it can arrive late. If the connection stops working without closing, the audio sent before the SDK replaces it is lost without any event.
+Only talk streams are confirmed. Audio sent through `createAgentAudioInputStream()` is not. While that audio is on its way, the SDK keeps a slow connection open as long as it still makes progress, so the audio can arrive late. If the connection makes no progress for about 5 seconds, the SDK replaces it, and the audio still on its way is lost without any event.
 
 #### Older engines
 
@@ -182,7 +182,7 @@ Confirming chunks needs an engine that answers heartbeats. Engines that do say s
 
 - A chunk is sent after the connection has closed for good.
 - A chunk is queued before the connection first opens, and it never opens.
-- A chunk is sent before the session is ready, and the session takes more than about 3 seconds to become ready. Until then the SDK can't tell an older engine from one that has stopped answering, so it fails the stream, and reconnects if the session still isn't ready after about 5 seconds. Waiting for `AnamEvent.SESSION_READY` before the first chunk avoids this.
+- A chunk is sent before the session is ready, and the session takes more than about 3 seconds to become ready. Until then the SDK can't tell an older engine from one that has stopped answering, so it fails the stream and reconnects. Waiting for `AnamEvent.SESSION_READY` before the first chunk avoids this.
 
 ### Speech across a tool call
 

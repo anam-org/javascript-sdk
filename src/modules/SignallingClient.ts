@@ -420,6 +420,10 @@ export class SignallingClient {
       this.closeSocket();
       this.heartbeat.reset();
       this.failBufferedTalkChunks();
+      // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+      if (this.stopSignal) {
+        return;
+      }
       this.heartbeatStats.stop();
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
@@ -517,6 +521,10 @@ export class SignallingClient {
     this.heartbeatReconnectInProgress = false;
     this.permanentlyClosed = true;
     this.failBufferedTalkChunks();
+    // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+    if (this.stopSignal) {
+      return;
+    }
     this.heartbeatStats.stop();
     this.publicEventEmitter.emit(
       AnamEvent.CONNECTION_CLOSED,
@@ -630,11 +638,12 @@ export class SignallingClient {
         'SignallingClient - heartbeats are still not answered after replacing the signalling socket; closing',
       );
       this.closeSocket();
+      this.heartbeat.reset();
       this.closePermanently({ failureStage: 'websocket_heartbeat' });
       return;
     }
     console.warn(
-      'SignallingClient - signalling socket is making no progress; replacing it',
+      'SignallingClient - heartbeat was not answered; replacing signalling socket',
     );
     this.unansweredHeartbeatReplacements += 1;
     this.heartbeatReconnectInProgress = true;
@@ -642,6 +651,10 @@ export class SignallingClient {
   }
 
   private onTalkStreamDeliveryFailed(correlationId: string) {
+    // A listener for an earlier stream in the same batch may have stopped the session.
+    if (this.stopSignal) {
+      return;
+    }
     // The stream has failed, so its earlier chunks must not fail it again later.
     this.heartbeat.drop(correlationId);
     this.heartbeatStats.recordFailedStream();
