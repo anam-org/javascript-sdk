@@ -174,7 +174,7 @@ A failure means the engine did not confirm the chunks, not that it never receive
 
 Ending the session is not a delivery failure. After `stopStreaming()`, or when the client emits `CONNECTION_CLOSED` because the server ended the session or the media connection failed, unconfirmed chunks are lost without `MESSAGE_DELIVERY_FAILED`, and chunks sent afterwards are dropped. Treat `CONNECTION_CLOSED` as the end of every open stream. The one exception is the signalling connection closing for good on its own: unconfirmed chunks then fail before `CONNECTION_CLOSED`.
 
-Only talk streams are confirmed. Audio sent through `createAgentAudioInputStream()` is not. While that audio is on its way, the SDK keeps a slow connection open as long as it still makes progress, so the audio can arrive late. If the connection makes no progress for about 5 seconds, the SDK replaces it, and the audio still on its way is lost without any event.
+Only talk streams are confirmed. Audio sent through `createAgentAudioInputStream()` is not. While that audio is on its way, the SDK keeps a slow connection open as long as the engine keeps answering, so the audio can arrive late. If the engine answers nothing for about 5 seconds, the SDK replaces the connection, and the audio still on its way is lost without any event.
 
 #### Older engines
 

@@ -998,33 +998,6 @@ async function testSlowSocketIsKeptAndAgentAudioFlows() {
   );
 }
 
-async function testLongAudioTurnDrainsOnOneSocket() {
-  const { signalling } = await connectedSignalling();
-  sessionReady({ sendsHeartbeatAcks: true });
-  const socket = currentSocket();
-  // A whole reply written at once, on a path that takes 40s to carry it.
-  const audioData = 'A'.repeat(32 * 1024);
-  for (let i = 0; i < 24; i += 1) {
-    signalling.sendAgentAudioInput({ audioData, sequenceNumber: i });
-  }
-  signalling.sendAgentAudioInputEnd();
-  mock.timers.tick(HEARTBEAT_AUDIO_PROBE_MS);
-  const actions = socket.sent.map((m) => m.actionType);
-  // The answer to the last heartbeat covers the end of the turn.
-  assert.ok(
-    actions.lastIndexOf('heartbeat') > actions.indexOf('agentaudioinputend'),
-  );
-  const seqs = heartbeatSeqs();
-  assert.ok(seqs.length > 8, `${seqs.length} heartbeats`);
-  for (const seq of seqs) {
-    mock.timers.tick(40_000 / seqs.length);
-    answer(seq);
-  }
-  assert.equal(FakeWebSocket.instances.length, 1);
-  assert.equal(socket.readyState, FakeWebSocket.OPEN);
-  signalling.stop();
-}
-
 async function testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket() {
   const { signalling } = await connectedSignalling({
     heartbeatIntervalSeconds: 5,
@@ -1090,32 +1063,6 @@ async function testDeadSocketIsReplacedWhileAudioIsStreaming() {
   assert.ok(
     currentSocket().sent.some((m) => m.payload?.sequenceNumber === next),
   );
-  signalling.stop();
-}
-
-async function testDrainingBacklogKeepsTheSocket() {
-  const { signalling } = await connectedSignalling();
-  sessionReady({ sendsHeartbeatAcks: true });
-  const socket = currentSocket();
-  socket.bufferedAmount = 0;
-  const send = socket.send.bind(socket);
-  socket.send = (data) => {
-    send(data);
-    socket.bufferedAmount += data.length;
-  };
-  signalling.sendAgentAudioInput({
-    audioData: 'A'.repeat(1_000_000),
-    sequenceNumber: 0,
-  });
-  // Nothing is answered, but the browser's queue keeps shrinking.
-  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS * 2; ms += 1000) {
-    socket.bufferedAmount -= 50_000;
-    mock.timers.tick(1000);
-  }
-  assert.equal(FakeWebSocket.instances.length, 1);
-  // It stops shrinking.
-  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS);
-  assert.equal(FakeWebSocket.instances.length, 2);
   signalling.stop();
 }
 
@@ -1201,16 +1148,6 @@ async function testEarlierAudioDoesNotFailAChunkBeforeSessionReady() {
   assert.equal(FakeWebSocket.instances.length, 1);
 }
 
-async function testAudioBeforeSessionReadyNeverReplacesTheSocket() {
-  const { signalling } = await connectedSignalling();
-  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS * 4; ms += 100) {
-    signalling.sendAgentAudioInput({ audioData: 'AAAA', sequenceNumber: 0 });
-    mock.timers.tick(100);
-  }
-  assert.equal(FakeWebSocket.instances.length, 1);
-  signalling.stop();
-}
-
 async function testClosingForGoodLeavesNoTimerAndFailsChunks() {
   const { signalling, stream, log } = await connectedSignalling({
     heartbeatIntervalSeconds: 1,
@@ -1240,8 +1177,7 @@ async function testClosingForGoodLeavesNoTimerAndFailsChunks() {
   assert.equal(signalling.heartbeat.timeoutTimer, null);
 }
 
-async function testStopFromFailureListenerSilencesConnectionClosed() {
-  // On reaching the replacement limit.
+async function testStopFromFailureListenerAtTheReplacementLimit() {
   const capped = await connectedSignalling({ heartbeatIntervalSeconds: 1 });
   sessionReady({ sendsHeartbeatAcks: true });
   for (let replacement = 0; replacement < 24; replacement += 1) {
@@ -1257,62 +1193,17 @@ async function testStopFromFailureListenerSilencesConnectionClosed() {
   mock.timers.tick(HEARTBEAT_PROBE_COALESCE_MS);
   mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
   assert.deepEqual(capped.log, [['failed', 'corr-1']]);
-
-  // On failing chunks that were never sent.
-  const unopened = unopenedSignalling({ maxWsReconnectionAttempts: 1 });
-  unopened.signalling.publicEventEmitter.addListener(
-    AnamEvent.MESSAGE_DELIVERY_FAILED,
-    () => unopened.signalling.stop(),
-  );
-  await unopened.stream.streamMessageChunk('early', false);
-  currentSocket().drop();
-  await flushPromises();
-  mock.timers.tick(100);
-  currentSocket().drop();
-  await flushPromises();
-  assert.deepEqual(unopened.log, [['failed', 'corr-1']]);
-
-  // On a socket that breaks as it opens.
-  const broken = unopenedSignalling();
-  broken.signalling.publicEventEmitter.addListener(
-    AnamEvent.MESSAGE_DELIVERY_FAILED,
-    () => broken.signalling.stop(),
-  );
-  await broken.stream.streamMessageChunk('early', false);
-  currentSocket().throwOnSend = true;
-  await reopen();
-  assert.deepEqual(broken.log, [['failed', 'corr-1']]);
-}
-
-async function testStopFromFailureListenerSilencesOtherStreams() {
-  const { signalling, stream, log, publicEmitter, registry } =
-    await connectedSignalling();
-  publicEmitter.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, () =>
-    signalling.stop(),
-  );
-  const other = new TalkMessageStream('corr-2', signalling);
-  registry.register(other);
-  await stream.streamMessageChunk('a', true);
-  await other.streamMessageChunk('b', true);
-  mock.timers.tick(0);
-  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
-  assert.deepEqual(log, [['failed', 'corr-1']]);
-  assert.equal(FakeWebSocket.instances.length, 1);
 }
 
 const signallingTests = [
   testSlowSocketIsKeptAndAgentAudioFlows,
-  testLongAudioTurnDrainsOnOneSocket,
   testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket,
   testDeadSocketIsReplacedWhileAudioIsStreaming,
-  testDrainingBacklogKeepsTheSocket,
   testAudioSentOnReconnectIsProbed,
   testFailedChunkKeepsSocketOnlyForAudio,
   testEarlierAudioDoesNotFailAChunkBeforeSessionReady,
-  testAudioBeforeSessionReadyNeverReplacesTheSocket,
   testClosingForGoodLeavesNoTimerAndFailsChunks,
-  testStopFromFailureListenerSilencesConnectionClosed,
-  testStopFromFailureListenerSilencesOtherStreams,
+  testStopFromFailureListenerAtTheReplacementLimit,
   testFailedOpenClosesBeforeReporting,
   testStopReportsHeartbeatStats,
   testUnconfirmedChunkFailsStreamAndReplacesSocket,

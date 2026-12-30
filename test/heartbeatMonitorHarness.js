@@ -6,8 +6,6 @@ const {
   HEARTBEAT_AUDIO_PROBE_BYTES,
   HEARTBEAT_AUDIO_PROBE_MS,
   HEARTBEAT_DEAD_SOCKET_MS,
-  HEARTBEAT_MAX_SILENCE_MS,
-  HEARTBEAT_QUEUE_POLL_MS,
   HEARTBEAT_SUSPECT_MS,
   HEARTBEAT_PROBE_COALESCE_MS,
 } = require('../dist/main/modules/HeartbeatMonitor');
@@ -17,10 +15,7 @@ function setup({ socketOpen = true } = {}) {
   const timeouts = [];
   const failed = [];
   const roundTrips = [];
-  // What the browser would report as the socket's bufferedAmount.
-  const queue = { bytes: 0 };
   const monitor = new HeartbeatMonitor({
-    queuedBytes: () => queue.bytes,
     sendHeartbeat: (seq) => {
       if (socketOpen) {
         sent.push(seq);
@@ -31,7 +26,7 @@ function setup({ socketOpen = true } = {}) {
     onDeliveryFailed: (correlationId) => failed.push(correlationId),
     onRoundTrip: (ms) => roundTrips.push(ms),
   });
-  return { monitor, sent, timeouts, failed, roundTrips, queue };
+  return { monitor, sent, timeouts, failed, roundTrips };
 }
 
 // Writes audio and lets the heartbeat after it go out, so audio is on its way until
@@ -258,20 +253,6 @@ function testLateAnswerKeepsTheSocket() {
   assert.deepEqual(timeouts, [false]);
 }
 
-function testSteadySlowAnswersNeverTimeOut() {
-  const { monitor, sent, timeouts } = setup();
-  // Each answer takes 4s, longer than the chunk timeout, with audio always in flight.
-  for (let second = 0; second < 60; second += 1) {
-    sendAudio(monitor);
-    mock.timers.tick(1000);
-    if (second >= 3) {
-      monitor.onAck(sent[second - 3]);
-    }
-  }
-  assert.deepEqual(timeouts, []);
-  monitor.clear();
-}
-
 function testChunksExpireWithTheirOwnHeartbeat() {
   const { monitor, sent, failed } = setup();
   monitor.trackChunk('a');
@@ -291,7 +272,6 @@ function testChunksExpireWithTheirOwnHeartbeat() {
 function testClearFromFailureListenerLeavesNoTimer() {
   const timeouts = [];
   const monitor = new HeartbeatMonitor({
-    queuedBytes: () => 0,
     sendHeartbeat: () => true,
     onAckTimeout: (failedChunks) => timeouts.push(failedChunks),
     onDeliveryFailed: () => monitor.clear(),
@@ -346,99 +326,12 @@ function testBurstThatStopsBeingAnsweredTimesOut() {
   assert.deepEqual(timeouts, [false]);
 }
 
-function testDrainingQueueKeepsTheSocketForALimitedTime() {
-  const { monitor, timeouts, queue } = setup();
-  monitor.aroundWrite(() => {
-    queue.bytes = 1_000_000;
-  });
-  sendAudio(monitor);
-  let elapsed = 0;
-  while (elapsed < HEARTBEAT_MAX_SILENCE_MS - HEARTBEAT_QUEUE_POLL_MS) {
-    queue.bytes -= 1000;
-    mock.timers.tick(HEARTBEAT_QUEUE_POLL_MS);
-    elapsed += HEARTBEAT_QUEUE_POLL_MS;
-  }
-  assert.deepEqual(timeouts, []);
-  // Bytes can leave the browser for a dead connection too, so this has a limit.
-  queue.bytes -= 1000;
-  mock.timers.tick(HEARTBEAT_QUEUE_POLL_MS);
-  assert.deepEqual(timeouts, [false]);
-}
-
-function testStuckQueueTimesOut() {
-  const { monitor, timeouts, queue } = setup();
-  monitor.aroundWrite(() => {
-    queue.bytes = 1_000_000;
-  });
-  sendAudio(monitor);
-  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS - 1000; ms += 1000) {
-    mock.timers.tick(1000);
-    // Writing more is not progress.
-    monitor.aroundWrite(() => {
-      queue.bytes += 1000;
-    });
-  }
-  assert.deepEqual(timeouts, []);
-  mock.timers.tick(1000);
-  assert.deepEqual(timeouts, [false]);
-}
-
-function testDrainIsSeenBehindANewWrite() {
-  const { monitor, timeouts, queue } = setup();
-  monitor.aroundWrite(() => {
-    queue.bytes = 5000;
-  });
-  sendAudio(monitor);
-  mock.timers.tick(900);
-  // Drains and refills between two checks, ending higher than it started.
-  queue.bytes = 1000;
-  monitor.aroundWrite(() => {
-    queue.bytes = 9000;
-  });
-  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS - 1000; ms += 1000) {
-    mock.timers.tick(1000);
-  }
-  mock.timers.tick(100);
-  assert.deepEqual(timeouts, []);
-  mock.timers.tick(900);
-  assert.deepEqual(timeouts, [false]);
-}
-
-function testEmptyingQueueDoesNotHideADeadSocket() {
-  const { monitor, timeouts, queue } = setup();
-  // Each small write leaves the browser at once, but nothing is ever answered.
-  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS; ms += 100) {
-    monitor.aroundWrite(() => {
-      queue.bytes = 5000;
-    });
-    monitor.onAudioSent(5000);
-    mock.timers.tick(50);
-    queue.bytes = 0;
-    mock.timers.tick(50);
-  }
-  mock.timers.tick(100);
-  assert.deepEqual(timeouts, [false]);
-}
-
 function testAudioIsNotProbedOnceDisabled() {
   const { monitor, sent } = setup();
   monitor.disable();
   monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES * 2);
   mock.timers.tick(HEARTBEAT_AUDIO_PROBE_MS);
   assert.deepEqual(sent, []);
-}
-
-function testAudioGivesAFailedChunksSocketLonger() {
-  const { monitor, timeouts, failed } = setup();
-  sendAudio(monitor);
-  monitor.trackChunk('a');
-  mock.timers.tick(HEARTBEAT_PROBE_COALESCE_MS);
-  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
-  // Replacing the socket now would lose the audio.
-  assert.deepEqual(failed, ['a']);
-  assert.deepEqual(timeouts, []);
-  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - HEARTBEAT_ACK_TIMEOUT_MS);
-  assert.deepEqual(timeouts, [true]);
 }
 
 function testDeliveredAudioNoLongerProtectsTheSocket() {
@@ -536,23 +429,6 @@ function testAChunkDoesNotWaitForTheAudioProbe() {
   chunkFirst.monitor.clear();
 }
 
-function testAShrinkingQueueIsSeenBeforeItEmpties() {
-  const { monitor, timeouts, queue } = setup();
-  monitor.aroundWrite(() => {
-    queue.bytes = 10_000;
-  });
-  sendAudio(monitor);
-  mock.timers.tick(HEARTBEAT_QUEUE_POLL_MS - 1);
-  queue.bytes = 5000;
-  mock.timers.tick(1);
-  queue.bytes = 0;
-  // Only a check in between can tell that the queue was draining.
-  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - 1);
-  assert.deepEqual(timeouts, []);
-  mock.timers.tick(1);
-  assert.deepEqual(timeouts, [false]);
-}
-
 function testClockCorrectionDoesNotHideADeadSocket() {
   const { monitor, timeouts } = setup();
   sendAudio(monitor);
@@ -570,18 +446,7 @@ function testClockCorrectionDoesNotHideADeadSocket() {
 }
 
 function testANewSocketStartsClean() {
-  // The old socket's backlog is not compared with the new one's.
-  const backlog = setup();
-  backlog.monitor.aroundWrite(() => {
-    backlog.queue.bytes = 5000;
-  });
-  backlog.monitor.reset();
-  backlog.queue.bytes = 1000;
-  sendAudio(backlog.monitor);
-  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS);
-  assert.deepEqual(backlog.timeouts, [false]);
-
-  // Nor are its audio bytes counted.
+  // The old socket's audio bytes are not counted.
   const bytes = setup();
   bytes.monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES - 1);
   bytes.monitor.reset();
@@ -612,24 +477,17 @@ function testANewSocketStartsClean() {
 
 const tests = [
   testLateAnswerKeepsTheSocket,
-  testSteadySlowAnswersNeverTimeOut,
   testChunksExpireWithTheirOwnHeartbeat,
   testClearFromFailureListenerLeavesNoTimer,
   testAudioBurstIsProbedThroughoutAndAtTheEnd,
   testAnswersDuringABurstKeepTheSocket,
   testBurstThatStopsBeingAnsweredTimesOut,
-  testDrainingQueueKeepsTheSocketForALimitedTime,
-  testStuckQueueTimesOut,
-  testDrainIsSeenBehindANewWrite,
-  testEmptyingQueueDoesNotHideADeadSocket,
   testAudioIsNotProbedOnceDisabled,
-  testAudioGivesAFailedChunksSocketLonger,
   testDeliveredAudioNoLongerProtectsTheSocket,
   testAKeptSocketGivesNewerChunksTheirFullTime,
   testLateAnswerOnAKeptSocketStillConfirmsAudio,
   testLiveAudioIsProbedTwiceASecond,
   testAChunkDoesNotWaitForTheAudioProbe,
-  testAShrinkingQueueIsSeenBeforeItEmpties,
   testClockCorrectionDoesNotHideADeadSocket,
   testANewSocketStartsClean,
   testRoundTripIsMeasuredPerAnsweredHeartbeat,

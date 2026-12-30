@@ -64,8 +64,6 @@ export class SignallingClient {
   private heartbeatStats: HeartbeatStats;
   private heartbeat = new HeartbeatMonitor({
     sendHeartbeat: (seq) => this.sendHeartbeat(seq),
-    // Some WebSocket implementations, such as React Native's, do not report it.
-    queuedBytes: () => this.socket?.bufferedAmount ?? 0,
     onAckTimeout: (failedChunks) => this.onHeartbeatAckTimeout(failedChunks),
     onDeliveryFailed: (correlationId) =>
       this.onTalkStreamDeliveryFailed(correlationId),
@@ -313,7 +311,7 @@ export class SignallingClient {
 
   private writeTo(socket: WebSocket, message: SignalMessage): void {
     const data = JSON.stringify(message);
-    this.heartbeat.aroundWrite(() => socket.send(data));
+    socket.send(data);
     if (
       message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT ||
       message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT_END
@@ -420,10 +418,6 @@ export class SignallingClient {
       this.closeSocket();
       this.heartbeat.reset();
       this.failBufferedTalkChunks();
-      // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
-      if (this.stopSignal) {
-        return;
-      }
       this.heartbeatStats.stop();
       this.publicEventEmitter.emit(
         AnamEvent.CONNECTION_CLOSED,
@@ -521,10 +515,6 @@ export class SignallingClient {
     this.heartbeatReconnectInProgress = false;
     this.permanentlyClosed = true;
     this.failBufferedTalkChunks();
-    // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
-    if (this.stopSignal) {
-      return;
-    }
     this.heartbeatStats.stop();
     this.publicEventEmitter.emit(
       AnamEvent.CONNECTION_CLOSED,
@@ -639,6 +629,10 @@ export class SignallingClient {
       );
       this.closeSocket();
       this.heartbeat.reset();
+      // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+      if (this.stopSignal) {
+        return;
+      }
       this.closePermanently({ failureStage: 'websocket_heartbeat' });
       return;
     }
@@ -651,10 +645,6 @@ export class SignallingClient {
   }
 
   private onTalkStreamDeliveryFailed(correlationId: string) {
-    // A listener for an earlier stream in the same batch may have stopped the session.
-    if (this.stopSignal) {
-      return;
-    }
     // The stream has failed, so its earlier chunks must not fail it again later.
     this.heartbeat.drop(correlationId);
     this.heartbeatStats.recordFailedStream();
