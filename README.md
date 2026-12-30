@@ -178,7 +178,7 @@ Only talk streams are confirmed. Audio sent through `createAgentAudioInputStream
 
 #### Older engines
 
-Confirming chunks needs an engine that answers heartbeats. Engines that do say so when the session becomes ready, with `sendsHeartbeatAcks: true` in the `sessionready` message. On an older engine, the SDK stops tracking chunks once the session is ready and sends them as before, queuing them while the connection reconnects. It still emits `MESSAGE_DELIVERY_FAILED` in three cases:
+Confirming chunks needs an engine that answers heartbeats. Engines that do say so when the session becomes ready, with `sendsHeartbeatAcks: true` in the `sessionready` message. On an older engine, the SDK stops tracking chunks once the session is ready and sends them as before, queuing them while the connection reconnects. It also doesn't replace a connection that stops answering, so the 5-second limit above doesn't apply. It still emits `MESSAGE_DELIVERY_FAILED` in three cases:
 
 - A chunk is sent after the connection has closed for good.
 - A chunk is queued before the connection first opens, and it never opens.

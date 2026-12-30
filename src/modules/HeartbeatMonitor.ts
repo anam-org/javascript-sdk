@@ -1,3 +1,5 @@
+import { getMonotonicNow } from '../lib/ConnectionMilestones';
+
 // A chunk fails when the heartbeat that would confirm it is unanswered for this long,
 // and so does the socket unless agent audio is on its way.
 export const HEARTBEAT_ACK_TIMEOUT_MS = 3000;
@@ -95,7 +97,7 @@ export class HeartbeatMonitor {
     if (!this.enabled) {
       return;
     }
-    const now = this.now();
+    const now = getMonotonicNow();
     this.lastSentAt = now;
     this.pending.push({ seq, sentAt: now });
     // This heartbeat covers everything a waiting probe was for.
@@ -137,7 +139,7 @@ export class HeartbeatMonitor {
     if (!answered) {
       return;
     }
-    this.lastAnswerAt = this.now();
+    this.lastAnswerAt = getMonotonicNow();
     this.callbacks.onRoundTrip?.(
       Math.round(this.lastAnswerAt - answered.sentAt),
     );
@@ -157,7 +159,7 @@ export class HeartbeatMonitor {
   public isSuspect(): boolean {
     return (
       this.pending.length > 0 &&
-      this.now() - this.pending[0].sentAt >= HEARTBEAT_SUSPECT_MS
+      getMonotonicNow() - this.pending[0].sentAt >= HEARTBEAT_SUSPECT_MS
     );
   }
 
@@ -183,11 +185,6 @@ export class HeartbeatMonitor {
   public clear(): void {
     this.forgetSocket();
     this.unconfirmed = [];
-  }
-
-  // Monotonic, so a corrected device clock cannot delay or bring forward a timeout.
-  private now(): number {
-    return performance.now();
   }
 
   // The times can stay: they are older than any heartbeat on the next socket, so
@@ -217,7 +214,7 @@ export class HeartbeatMonitor {
   // Sends a heartbeat at least minGapMs after the last one, or sooner if one is
   // already due sooner.
   private requestProbe(minGapMs: number): void {
-    const now = this.now();
+    const now = getMonotonicNow();
     const dueAt = Math.max(now, this.lastSentAt + minGapMs);
     if (this.probeTimer) {
       if (this.probeDueAt <= dueAt) {
@@ -259,12 +256,12 @@ export class HeartbeatMonitor {
         this.timeoutTimer = null;
         this.onDeadline();
       },
-      Math.max(0, Math.ceil(deadline - this.now())),
+      Math.max(0, Math.ceil(deadline - getMonotonicNow())),
     );
   }
 
   private onDeadline(): void {
-    const now = this.now();
+    const now = getMonotonicNow();
     const isOverdue = ({ sentAt }: PendingHeartbeat) =>
       now - sentAt >= HEARTBEAT_ACK_TIMEOUT_MS;
     const overdue = this.pending.filter(isOverdue);
