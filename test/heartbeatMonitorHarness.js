@@ -326,6 +326,24 @@ function testBurstThatStopsBeingAnsweredTimesOut() {
   assert.deepEqual(timeouts, [false]);
 }
 
+function testDeadSocketTimesOutInABackgroundTab() {
+  // Some browsers delay every timer in a background tab by at least 1s.
+  const setTimer = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms) =>
+    setTimer(callback, Math.max(1000, ms));
+  try {
+    const { monitor, timeouts } = setup();
+    for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS + 1000; ms += 500) {
+      monitor.onAudioSent(HEARTBEAT_AUDIO_PROBE_BYTES);
+      mock.timers.tick(500);
+    }
+    assert.deepEqual(timeouts, [false]);
+    monitor.clear();
+  } finally {
+    globalThis.setTimeout = setTimer;
+  }
+}
+
 function testAudioIsNotProbedOnceDisabled() {
   const { monitor, sent } = setup();
   monitor.disable();
@@ -495,6 +513,7 @@ const tests = [
   testAudioBurstIsProbedThroughoutAndAtTheEnd,
   testAnswersDuringABurstKeepTheSocket,
   testBurstThatStopsBeingAnsweredTimesOut,
+  testDeadSocketTimesOutInABackgroundTab,
   testAudioIsNotProbedOnceDisabled,
   testAudioGivesAFailedChunksSocketLonger,
   testDeliveredAudioNoLongerProtectsTheSocket,

@@ -80,6 +80,7 @@ export class HeartbeatMonitor {
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private probeDueAt = 0;
   private timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private timeoutDueAt = 0;
   private callbacks: HeartbeatMonitorCallbacks;
 
   constructor(callbacks: HeartbeatMonitorCallbacks) {
@@ -233,11 +234,8 @@ export class HeartbeatMonitor {
   }
 
   private scheduleTimeout(): void {
-    if (this.timeoutTimer) {
-      clearTimeout(this.timeoutTimer);
-      this.timeoutTimer = null;
-    }
     if (this.pending.length === 0) {
+      this.clearTimeoutTimer();
       return;
     }
     // Both lists are in sending order, so the first chunk is the first to expire. Its
@@ -251,6 +249,14 @@ export class HeartbeatMonitor {
         ? chunkHeartbeat.sentAt + HEARTBEAT_ACK_TIMEOUT_MS
         : Infinity,
     );
+    // Setting the timer again would push it back in a background tab, where some browsers
+    // delay every timer by at least 1s. Audio sends heartbeats faster than that, so on a
+    // dead socket the timer would never run.
+    if (this.timeoutTimer && this.timeoutDueAt === deadline) {
+      return;
+    }
+    this.clearTimeoutTimer();
+    this.timeoutDueAt = deadline;
     this.timeoutTimer = setTimeout(
       () => {
         this.timeoutTimer = null;
@@ -304,11 +310,15 @@ export class HeartbeatMonitor {
     }
   }
 
-  private clearTimers(): void {
-    this.clearProbeTimer();
+  private clearTimeoutTimer(): void {
     if (this.timeoutTimer) {
       clearTimeout(this.timeoutTimer);
       this.timeoutTimer = null;
     }
+  }
+
+  private clearTimers(): void {
+    this.clearProbeTimer();
+    this.clearTimeoutTimer();
   }
 }
