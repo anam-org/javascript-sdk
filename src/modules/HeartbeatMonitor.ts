@@ -13,8 +13,9 @@ export const HEARTBEAT_DEAD_SOCKET_MS = 5000;
 // enough that a path well below the rate of speech still answers within
 // HEARTBEAT_DEAD_SOCKET_MS.
 export const HEARTBEAT_AUDIO_PROBE_BYTES = 32 * 1024;
-// An unanswered heartbeat older than this makes the socket suspect: new talk-stream
-// chunks fail instead of being written into it. A healthy answer takes well under 1s.
+// Waiting this long for an answer makes the socket suspect: new talk-stream chunks fail
+// instead of being written into it. A healthy answer takes well under 1s, and answers
+// that keep arriving while agent audio is on its way restart the wait.
 export const HEARTBEAT_SUSPECT_MS = 1500;
 // Chunks written within this window share one confirming heartbeat.
 export const HEARTBEAT_PROBE_COALESCE_MS = 100;
@@ -160,7 +161,7 @@ export class HeartbeatMonitor {
   public isSuspect(): boolean {
     return (
       this.pending.length > 0 &&
-      getMonotonicNow() - this.pending[0].sentAt >= HEARTBEAT_SUSPECT_MS
+      getMonotonicNow() - this.waitingSince() >= HEARTBEAT_SUSPECT_MS
     );
   }
 
@@ -189,7 +190,7 @@ export class HeartbeatMonitor {
   }
 
   // The times can stay: they are older than any heartbeat on the next socket, so
-  // deadAt() ignores them.
+  // waitingSince() ignores them.
   private forgetSocket(): void {
     this.pending = [];
     this.excused = [];
@@ -199,17 +200,27 @@ export class HeartbeatMonitor {
     this.clearTimers();
   }
 
+  // When the current wait for an answer began. Only meaningful while a heartbeat is
+  // waiting. One waiting behind audio could not be answered before that audio, so an
+  // answer to earlier audio restarts the wait.
+  private waitingSince(): number {
+    return Math.max(
+      this.pending[0].sentAt,
+      this.audioConfirmedBy === null
+        ? this.audioConfirmedAt
+        : this.lastAnswerAt,
+    );
+  }
+
   // When the socket is presumed dead unless it makes progress first. Only
   // meaningful while a heartbeat is waiting.
   private deadAt(): number {
-    const oldestSentAt = this.pending[0].sentAt;
-    if (this.audioConfirmedBy === null) {
-      // A heartbeat that was waiting behind audio could not be answered before it.
-      return (
-        Math.max(oldestSentAt, this.audioConfirmedAt) + HEARTBEAT_ACK_TIMEOUT_MS
-      );
-    }
-    return Math.max(oldestSentAt, this.lastAnswerAt) + HEARTBEAT_DEAD_SOCKET_MS;
+    return (
+      this.waitingSince() +
+      (this.audioConfirmedBy === null
+        ? HEARTBEAT_ACK_TIMEOUT_MS
+        : HEARTBEAT_DEAD_SOCKET_MS)
+    );
   }
 
   // Sends a heartbeat at least minGapMs after the last one, or sooner if one is

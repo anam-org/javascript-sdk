@@ -1037,6 +1037,37 @@ async function testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket() {
   signalling.stop();
 }
 
+async function testChunkIsSentWhileAudioIsStillBeingAnswered() {
+  const { signalling, stream, log } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  // A burst on a path that carries 32KB every 500ms. Its last heartbeats wait for
+  // seconds, but answers keep coming.
+  for (let i = 0; i < 8; i += 1) {
+    signalling.sendAgentAudioInput({ audioData: 'A'.repeat(32 * 1024) });
+  }
+  const audioSeqs = heartbeatSeqs();
+  assert.equal(audioSeqs.length, 8);
+  for (const seq of audioSeqs.slice(0, 5)) {
+    mock.timers.tick(500);
+    answer(seq);
+  }
+  await sendChunk(stream, 'during audio', true);
+  assert.equal(talkSent(currentSocket()).length, 1);
+  for (const seq of heartbeatSeqs().slice(5)) {
+    mock.timers.tick(500);
+    answer(seq);
+  }
+  assert.deepEqual(log, []);
+
+  // Without answers the socket is still suspect.
+  signalling.sendAgentAudioInput({ audioData: 'A'.repeat(32 * 1024) });
+  mock.timers.tick(HEARTBEAT_SUSPECT_MS);
+  void signalling.sendTalkMessage({ content: 'late', correlationId: 'corr-2' });
+  assert.equal(talkSent(currentSocket()).length, 1);
+  assert.deepEqual(log, [['failed', 'corr-2']]);
+  signalling.stop();
+}
+
 async function testDeadSocketIsReplacedWhileAudioIsStreaming() {
   const { signalling } = await connectedSignalling();
   sessionReady({ sendsHeartbeatAcks: true });
@@ -1210,6 +1241,7 @@ async function testStopFromFailureListenerAtTheReplacementLimit() {
 const signallingTests = [
   testSlowSocketIsKeptAndAgentAudioFlows,
   testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket,
+  testChunkIsSentWhileAudioIsStillBeingAnswered,
   testDeadSocketIsReplacedWhileAudioIsStreaming,
   testAudioSentOnReconnectIsProbed,
   testEndOfAudioIsProbed,
