@@ -563,23 +563,23 @@ export class SignallingClient {
     console.error('SignallingClient - onError: ', event);
   }
 
+  // Takes messages off one at a time, because a stream can fail part way through, and
+  // that removes its remaining chunks from the buffer.
   private flushSendingBuffer() {
-    const newBuffer: SignalMessage[] = [];
-    if (this.sendingBuffer.length > 0) {
-      this.sendingBuffer.forEach((message: SignalMessage) => {
-        if (this.socket?.readyState === WebSocket.OPEN) {
-          this.writeTo(this.socket, message);
-          if (message.actionType === SignalMessageAction.TALK_STREAM_INPUT) {
-            this.heartbeat.trackChunk(
-              (message.payload as TalkMessageStreamPayload).correlationId,
-            );
-          }
-        } else {
-          newBuffer.push(message);
-        }
-      });
+    while (
+      this.sendingBuffer.length > 0 &&
+      this.socket?.readyState === WebSocket.OPEN
+    ) {
+      const message = this.sendingBuffer[0];
+      this.writeTo(this.socket, message);
+      // Only once written, so a chunk whose write throws is still failed.
+      this.sendingBuffer.shift();
+      if (message.actionType === SignalMessageAction.TALK_STREAM_INPUT) {
+        this.heartbeat.trackChunk(
+          (message.payload as TalkMessageStreamPayload).correlationId,
+        );
+      }
     }
-    this.sendingBuffer = newBuffer;
   }
 
   // No socket will open to send them, so their streams fail.
@@ -645,8 +645,15 @@ export class SignallingClient {
   }
 
   private onTalkStreamDeliveryFailed(correlationId: string) {
-    // The stream has failed, so its earlier chunks must not fail it again later.
+    // The stream has failed, so its earlier chunks must not fail it again later, and
+    // its queued ones must not be sent.
     this.heartbeat.drop(correlationId);
+    this.sendingBuffer = this.sendingBuffer.filter(
+      (message) =>
+        message.actionType !== SignalMessageAction.TALK_STREAM_INPUT ||
+        (message.payload as TalkMessageStreamPayload).correlationId !==
+          correlationId,
+    );
     this.heartbeatStats.recordFailedStream();
     this.internalEventEmitter.emit(
       InternalEvent.TALK_STREAM_DELIVERY_FAILED,
