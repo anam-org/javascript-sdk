@@ -10,6 +10,7 @@ export class AgentAudioInputStream {
   constructor(
     config: AgentAudioInputConfig,
     signallingClient: SignallingClient,
+    private readonly onSequenceStart?: () => void,
   ) {
     this.config = config;
     this.signallingClient = signallingClient;
@@ -33,6 +34,9 @@ export class AgentAudioInputStream {
       sequenceNumber: this.sequenceNumber++,
     };
 
+    if (payload.sequenceNumber === 0) {
+      this.onSequenceStart?.();
+    }
     this.signallingClient.sendAgentAudioInput(payload);
   }
 

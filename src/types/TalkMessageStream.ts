@@ -45,7 +45,11 @@ export class TalkMessageStream {
   private signallingClient: SignallingClient;
   private lastUtteranceId?: string;
 
-  constructor(correlationId: string, signallingClient: SignallingClient) {
+  constructor(
+    correlationId: string,
+    signallingClient: SignallingClient,
+    private readonly onSpeechStart?: () => void,
+  ) {
     this.correlationId = correlationId;
     this.signallingClient = signallingClient;
   }
@@ -140,6 +144,9 @@ export class TalkMessageStream {
       ? TalkMessageStreamState.ENDED
       : TalkMessageStreamState.STREAMING;
 
+    if (payload.startOfSpeech) {
+      this.onSpeechStart?.();
+    }
     // send message to signalling client
     await this.signallingClient.sendTalkMessage(payload);
   }
