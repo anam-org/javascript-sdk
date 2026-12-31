@@ -293,11 +293,12 @@ export class SignallingClient {
   // reports OPEN and accepts writes that never arrive. That is why talk-stream
   // chunks are also tracked until a heartbeat answer confirms them.
   private sendIfOpen(message: SignalMessage): boolean {
-    if (this.socket?.readyState !== WebSocket.OPEN) {
+    const socket = this.socket;
+    if (socket?.readyState !== WebSocket.OPEN) {
       return false;
     }
     try {
-      this.socket.send(JSON.stringify(message));
+      this.writeTo(socket, message);
     } catch (error) {
       console.error(
         'SignallingClient - sendIfOpen: error sending message',
@@ -306,6 +307,18 @@ export class SignallingClient {
       return false;
     }
     return true;
+  }
+
+  private writeTo(socket: WebSocket, message: SignalMessage): void {
+    const data = JSON.stringify(message);
+    socket.send(data);
+    if (
+      message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT ||
+      message.actionType === SignalMessageAction.AGENT_AUDIO_INPUT_END
+    ) {
+      // Audio is base64, so its length in characters is its length in bytes.
+      this.heartbeat.onAudioSent(data.length);
+    }
   }
 
   public async sendTalkMessage(payload: TalkMessageStreamPayload) {
@@ -558,23 +571,23 @@ export class SignallingClient {
     console.error('SignallingClient - onError: ', event);
   }
 
+  // Takes messages off one at a time, because a stream can fail part way through, and
+  // that removes its remaining chunks from the buffer.
   private flushSendingBuffer() {
-    const newBuffer: SignalMessage[] = [];
-    if (this.sendingBuffer.length > 0) {
-      this.sendingBuffer.forEach((message: SignalMessage) => {
-        if (this.socket?.readyState === WebSocket.OPEN) {
-          this.socket.send(JSON.stringify(message));
-          if (message.actionType === SignalMessageAction.TALK_STREAM_INPUT) {
-            this.heartbeat.trackChunk(
-              (message.payload as TalkMessageStreamPayload).correlationId,
-            );
-          }
-        } else {
-          newBuffer.push(message);
-        }
-      });
+    while (
+      this.sendingBuffer.length > 0 &&
+      this.socket?.readyState === WebSocket.OPEN
+    ) {
+      const message = this.sendingBuffer[0];
+      this.writeTo(this.socket, message);
+      // Only once written, so a chunk whose write throws is still failed.
+      this.sendingBuffer.shift();
+      if (message.actionType === SignalMessageAction.TALK_STREAM_INPUT) {
+        this.heartbeat.trackChunk(
+          (message.payload as TalkMessageStreamPayload).correlationId,
+        );
+      }
     }
-    this.sendingBuffer = newBuffer;
   }
 
   // No socket will open to send them, so their streams fail.
@@ -604,8 +617,8 @@ export class SignallingClient {
   }
 
   private onHeartbeatAckTimeout(failedChunks: boolean) {
-    // Before sessionready the engine may be an older one that never answers, so a
-    // missing answer only justifies a new socket when chunks were waiting on it.
+    // Before sessionready the engine may be an older one that never answers, so
+    // missing answers only justify a new socket when chunks failed for want of one.
     if (this.engineSendsHeartbeatAcks === undefined && !failedChunks) {
       return;
     }
@@ -623,6 +636,11 @@ export class SignallingClient {
         'SignallingClient - heartbeats are still not answered after replacing the signalling socket; closing',
       );
       this.closeSocket();
+      this.heartbeat.reset();
+      // A MESSAGE_DELIVERY_FAILED listener may have stopped the session.
+      if (this.stopSignal) {
+        return;
+      }
       this.closePermanently({ failureStage: 'websocket_heartbeat' });
       return;
     }
@@ -641,6 +659,13 @@ export class SignallingClient {
     }
     // The stream has failed, so its earlier chunks must not fail it again later.
     this.heartbeat.drop(correlationId);
+    // Nor must its queued ones be sent.
+    this.sendingBuffer = this.sendingBuffer.filter(
+      (message) =>
+        message.actionType !== SignalMessageAction.TALK_STREAM_INPUT ||
+        (message.payload as TalkMessageStreamPayload).correlationId !==
+          correlationId,
+    );
     this.heartbeatStats.recordFailedStream();
     this.internalEventEmitter.emit(
       InternalEvent.TALK_STREAM_DELIVERY_FAILED,

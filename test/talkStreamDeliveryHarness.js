@@ -18,6 +18,8 @@ const {
 const { AnamEvent, ConnectionClosedCode } = require('../dist/main/types');
 const {
   HEARTBEAT_ACK_TIMEOUT_MS,
+  HEARTBEAT_AUDIO_PROBE_MS,
+  HEARTBEAT_DEAD_SOCKET_MS,
   HEARTBEAT_SUSPECT_MS,
   HEARTBEAT_PROBE_COALESCE_MS,
 } = require('../dist/main/modules/HeartbeatMonitor');
@@ -1008,7 +1010,286 @@ async function testFailedOpenClosesBeforeReporting() {
   assert.equal(FakeWebSocket.instances.length, 1);
 }
 
+async function testSlowSocketIsKeptAndAgentAudioFlows() {
+  const { signalling, stream, log } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  const socket = currentSocket();
+  await stream.streamMessageChunk('slow', true);
+  mock.timers.tick(0);
+  // The answer takes 4s, as on a congested path. The talk stream is reported, but
+  // the socket and the agent audio being written to it are left alone.
+  for (let second = 0; second < 4; second += 1) {
+    signalling.sendAgentAudioInput({ sequenceNumber: second });
+    mock.timers.tick(1000);
+  }
+  assert.deepEqual(log, [['failed', 'corr-1']]);
+  // Every answer comes 4s late, the ones to the audio's own heartbeats included.
+  for (const seq of heartbeatSeqs()) {
+    answer(seq);
+    mock.timers.tick(1000);
+  }
+  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS * 2);
+  assert.equal(FakeWebSocket.instances.length, 1);
+  assert.equal(socket.readyState, FakeWebSocket.OPEN);
+  assert.deepEqual(
+    socket.sent
+      .filter((m) => m.actionType === 'agentaudioinput')
+      .map((m) => m.payload.sequenceNumber),
+    [0, 1, 2, 3],
+  );
+}
+
+async function testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket() {
+  const { signalling } = await connectedSignalling({
+    heartbeatIntervalSeconds: 5,
+  });
+  sessionReady({ sendsHeartbeatAcks: true });
+  const socket = currentSocket();
+  // A path that carries 30KB/s in order. A whole reply is written at once, so the
+  // regular heartbeats wait behind it for many seconds.
+  const inFlight = [];
+  let budget = 0;
+  const send = socket.send.bind(socket);
+  socket.send = (data) => {
+    send(data);
+    inFlight.push({ message: JSON.parse(data), bytes: data.length });
+  };
+  for (let i = 0; i < 120; i += 1) {
+    signalling.sendAgentAudioInput({
+      audioData: 'A'.repeat(6400),
+      sequenceNumber: i,
+    });
+  }
+  signalling.sendAgentAudioInputEnd();
+  for (let ms = 0; ms < 60_000; ms += 50) {
+    mock.timers.tick(50);
+    budget = inFlight.length > 0 ? budget + 1536 : 0;
+    while (inFlight.length > 0 && inFlight[0].bytes <= budget) {
+      const { message, bytes } = inFlight.shift();
+      budget -= bytes;
+      if (message.actionType === 'heartbeat') {
+        answer(message.payload.seq);
+        // Each answer is its own message, so timers can run before the next one.
+        mock.timers.tick(1);
+      }
+    }
+    assert.equal(FakeWebSocket.instances.length, 1, `replaced after ${ms}ms`);
+  }
+  signalling.stop();
+}
+
+async function testChunkIsSentWhileAudioIsStillBeingAnswered() {
+  const { signalling, stream, log } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  // A burst on a path that carries 32KB every 500ms. Its last heartbeats wait for
+  // seconds, but answers keep coming.
+  for (let i = 0; i < 8; i += 1) {
+    signalling.sendAgentAudioInput({ audioData: 'A'.repeat(32 * 1024) });
+  }
+  const audioSeqs = heartbeatSeqs();
+  assert.equal(audioSeqs.length, 8);
+  for (const seq of audioSeqs.slice(0, 5)) {
+    mock.timers.tick(500);
+    answer(seq);
+  }
+  await sendChunk(stream, 'during audio', true);
+  assert.equal(talkSent(currentSocket()).length, 1);
+  for (const seq of heartbeatSeqs().slice(5)) {
+    mock.timers.tick(500);
+    answer(seq);
+  }
+  assert.deepEqual(log, []);
+
+  // Without answers the socket is still suspect.
+  signalling.sendAgentAudioInput({ audioData: 'A'.repeat(32 * 1024) });
+  mock.timers.tick(HEARTBEAT_SUSPECT_MS);
+  void signalling.sendTalkMessage({ content: 'late', correlationId: 'corr-2' });
+  assert.equal(talkSent(currentSocket()).length, 1);
+  assert.deepEqual(log, [['failed', 'corr-2']]);
+  signalling.stop();
+}
+
+async function testDeadSocketIsReplacedWhileAudioIsStreaming() {
+  const { signalling } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  currentSocket().swallow = true;
+  const audioData = 'A'.repeat(4096);
+  let sequenceNumber = 0;
+  const streamFor = (ms) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+      signalling.sendAgentAudioInput({
+        audioData,
+        sequenceNumber: sequenceNumber++,
+      });
+      mock.timers.tick(100);
+    }
+  };
+  streamFor(HEARTBEAT_DEAD_SOCKET_MS - 200);
+  assert.equal(FakeWebSocket.instances.length, 1);
+  streamFor(400);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  // Audio sent while the new socket connects goes out on it.
+  const next = sequenceNumber;
+  signalling.sendAgentAudioInput({ audioData, sequenceNumber: next });
+  await reopen();
+  assert.ok(
+    currentSocket().sent.some((m) => m.payload?.sequenceNumber === next),
+  );
+  signalling.stop();
+}
+
+async function testAudioSentOnReconnectIsProbed() {
+  const { signalling } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  currentSocket().drop();
+  await flushPromises();
+  signalling.sendAgentAudioInput({ audioData: 'AAAA', sequenceNumber: 0 });
+  mock.timers.tick(100);
+  await reopen();
+  mock.timers.tick(HEARTBEAT_AUDIO_PROBE_MS);
+  assert.deepEqual(
+    currentSocket().sent.map((m) => m.actionType),
+    ['agentaudioinput', 'heartbeat'],
+  );
+  signalling.stop();
+}
+
+async function testEndOfAudioIsProbed() {
+  const { signalling } = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  signalling.sendAgentAudioInputEnd();
+  mock.timers.tick(HEARTBEAT_AUDIO_PROBE_MS);
+  assert.deepEqual(
+    currentSocket().sent.map((m) => m.actionType),
+    ['agentaudioinputend', 'heartbeat'],
+  );
+  signalling.stop();
+}
+
+async function testFailedChunkKeepsSocketOnlyForAudio() {
+  // A stream whose second chunk is refused: the first is still in flight, and must not
+  // arrive after the app has fallen back.
+  const talkOnly = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  await sendChunk(talkOnly.stream, 'a');
+  mock.timers.tick(HEARTBEAT_SUSPECT_MS);
+  await talkOnly.stream.streamMessageChunk('b', false);
+  assert.deepEqual(talkOnly.log, [['failed', 'corr-1']]);
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS - HEARTBEAT_SUSPECT_MS);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  talkOnly.signalling.stop();
+
+  const withAudio = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  withAudio.signalling.sendAgentAudioInput({
+    audioData: 'AAAA',
+    sequenceNumber: 0,
+  });
+  await sendChunk(withAudio.stream, 'a');
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.deepEqual(withAudio.log, [['failed', 'corr-1']]);
+  assert.equal(FakeWebSocket.instances.length, 1);
+  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  withAudio.signalling.stop();
+
+  // Audio that a failure listener sends does not keep the socket, and goes out on the
+  // next one instead of being lost with this one.
+  const audioOnFailure = await connectedSignalling();
+  sessionReady({ sendsHeartbeatAcks: true });
+  audioOnFailure.publicEmitter.addListener(
+    AnamEvent.MESSAGE_DELIVERY_FAILED,
+    () =>
+      audioOnFailure.signalling.sendAgentAudioInput({
+        audioData: 'AAAA',
+        sequenceNumber: 0,
+      }),
+  );
+  await sendChunk(audioOnFailure.stream, 'a');
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.deepEqual(audioOnFailure.log, [['failed', 'corr-1']]);
+  assert.equal(FakeWebSocket.instances.length, 2);
+  await reopen();
+  const audioSent = (socket) =>
+    socket.sent.filter((m) => m.actionType === 'agentaudioinput').length;
+  assert.deepEqual(FakeWebSocket.instances.map(audioSent), [0, 1]);
+  audioOnFailure.signalling.stop();
+}
+
+async function testEarlierAudioDoesNotFailAChunkBeforeSessionReady() {
+  const { signalling, stream, log } = await connectedSignalling();
+  signalling.sendAgentAudioInput({ audioData: 'AAAA', sequenceNumber: 0 });
+  mock.timers.tick(0);
+  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS - 200);
+  await stream.streamMessageChunk('a', true);
+  mock.timers.tick(0);
+  // The audio's heartbeat has now waited too long, but the chunk's has not.
+  mock.timers.tick(700);
+  assert.deepEqual(log, []);
+  sessionReady({});
+  mock.timers.tick(HEARTBEAT_DEAD_SOCKET_MS * 2);
+  assert.deepEqual(log, []);
+  assert.equal(FakeWebSocket.instances.length, 1);
+}
+
+async function testClosingForGoodLeavesNoTimerAndFailsChunks() {
+  const { signalling, stream, log } = await connectedSignalling({
+    heartbeatIntervalSeconds: 1,
+  });
+  sessionReady({ sendsHeartbeatAcks: true });
+  for (let replacement = 0; replacement < 24; replacement += 1) {
+    await timeOutSocket();
+  }
+  currentSocket().swallow = true;
+  const sendAudio = () =>
+    signalling.sendAgentAudioInput({ audioData: 'AAAA', sequenceNumber: 0 });
+  sendAudio();
+  mock.timers.tick(0);
+  mock.timers.tick(1000);
+  await stream.streamMessageChunk('a', true);
+  mock.timers.tick(HEARTBEAT_PROBE_COALESCE_MS);
+  for (let ms = 0; ms < HEARTBEAT_DEAD_SOCKET_MS; ms += 40) {
+    sendAudio();
+    mock.timers.tick(40);
+  }
+  assert.equal(signalling.isPermanentlyClosed(), true);
+  assert.deepEqual(
+    log.map(([kind]) => kind),
+    ['failed', 'closed'],
+  );
+  assert.equal(signalling.heartbeat.probeTimer, null);
+  assert.equal(signalling.heartbeat.timeoutTimer, null);
+}
+
+async function testStopFromFailureListenerAtTheReplacementLimit() {
+  const capped = await connectedSignalling({ heartbeatIntervalSeconds: 1 });
+  sessionReady({ sendsHeartbeatAcks: true });
+  for (let replacement = 0; replacement < 24; replacement += 1) {
+    await timeOutSocket();
+  }
+  capped.publicEmitter.addListener(AnamEvent.MESSAGE_DELIVERY_FAILED, () =>
+    capped.signalling.stop(),
+  );
+  currentSocket().swallow = true;
+  mock.timers.tick(1000);
+  mock.timers.tick(1000);
+  await capped.stream.streamMessageChunk('a', true);
+  mock.timers.tick(HEARTBEAT_PROBE_COALESCE_MS);
+  mock.timers.tick(HEARTBEAT_ACK_TIMEOUT_MS);
+  assert.deepEqual(capped.log, [['failed', 'corr-1']]);
+}
+
 const signallingTests = [
+  testSlowSocketIsKeptAndAgentAudioFlows,
+  testHeartbeatsQueuedBehindAudioDoNotReplaceTheSocket,
+  testChunkIsSentWhileAudioIsStillBeingAnswered,
+  testDeadSocketIsReplacedWhileAudioIsStreaming,
+  testAudioSentOnReconnectIsProbed,
+  testEndOfAudioIsProbed,
+  testFailedChunkKeepsSocketOnlyForAudio,
+  testEarlierAudioDoesNotFailAChunkBeforeSessionReady,
+  testClosingForGoodLeavesNoTimerAndFailsChunks,
+  testStopFromFailureListenerAtTheReplacementLimit,
   testFailedOpenClosesBeforeReporting,
   testStopReportsHeartbeatStats,
   testUnconfirmedChunkFailsStreamAndReplacesSocket,
@@ -1051,15 +1332,19 @@ const signallingTests = [
 ];
 
 async function runSignallingTests() {
+  // The heartbeat monitor uses a monotonic clock, which mock timers do not cover.
+  const realPerformanceNow = performance.now;
   for (const test of signallingTests) {
     mock.timers.enable({
       apis: ['setTimeout', 'setInterval', 'Date'],
       now: 1_000_000,
     });
+    performance.now = () => Date.now();
     try {
       await test();
     } finally {
       mock.timers.reset();
+      performance.now = realPerformanceNow;
     }
   }
 }

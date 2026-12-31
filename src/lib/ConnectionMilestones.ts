@@ -187,7 +187,7 @@ export class ClientConnectionMilestoneRecorder {
   }
 }
 
-const getMonotonicNow = () => {
+export const getMonotonicNow = () => {
   if (typeof performance !== 'undefined') {
     return performance.now();
   }
