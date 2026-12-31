@@ -80,6 +80,9 @@ export class SignallingClient {
     internalEventEmitter: InternalEventEmitter,
     apiGatewayConfig?: ApiGatewayConfig,
     connectionMilestones?: ClientConnectionMilestoneRecorder,
+    // Called once CONNECTION_CLOSED has been emitted for a signalling
+    // connection that will not be reopened.
+    private readonly onPermanentClose?: () => void,
   ) {
     this.publicEventEmitter = publicEventEmitter;
     this.internalEventEmitter = internalEventEmitter;
@@ -410,10 +413,7 @@ export class SignallingClient {
         return;
       }
       this.heartbeatStats.stop();
-      this.publicEventEmitter.emit(
-        AnamEvent.CONNECTION_CLOSED,
-        ConnectionClosedCode.SIGNALLING_CLIENT_CONNECTION_FAILURE,
-      );
+      this.emitPermanentClose();
     }
   }
 
@@ -511,10 +511,19 @@ export class SignallingClient {
       return;
     }
     this.heartbeatStats.stop();
-    this.publicEventEmitter.emit(
-      AnamEvent.CONNECTION_CLOSED,
-      ConnectionClosedCode.SIGNALLING_CLIENT_CONNECTION_FAILURE,
-    );
+    this.emitPermanentClose();
+  }
+
+  private emitPermanentClose() {
+    try {
+      this.publicEventEmitter.emit(
+        AnamEvent.CONNECTION_CLOSED,
+        ConnectionClosedCode.SIGNALLING_CLIENT_CONNECTION_FAILURE,
+      );
+    } finally {
+      // Runs even if a listener throws, or the microphone would stay open.
+      this.onPermanentClose?.();
+    }
   }
 
   private getMaxReconnectionAttempts(event?: CloseEvent): number {

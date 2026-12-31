@@ -25,6 +25,7 @@ import {
   DataChannelMessage,
   InputAudioState,
   InternalEvent,
+  InternalEventCallbacks,
   SignalMessage,
   SignalMessageAction,
   StreamingClientOptions,
@@ -100,7 +101,13 @@ export class StreamingClient {
   // credentials); otherwise the engine adds them against the old generation and
   // drops them. null = not buffering (normal path).
   private iceRestartCandidateBuffer: RTCIceCandidate[] | null = null;
+  private readonly removeInternalListeners: (() => void)[] = [];
   private inputAudioStream: MediaStream | null = null;
+  // True while inputAudioStream is one the caller passed in. The caller may use
+  // its tracks elsewhere, so the SDK never stops them.
+  private inputAudioIsCallers = false;
+  // What `enabled` was on each of the caller's tracks before the SDK muted it.
+  private readonly callerTracksMuted = new Map<MediaStreamTrack, boolean>();
   private dataChannel: RTCDataChannel | null = null;
   private sessionDataChannelNegotiation: SessionDataChannelNegotiation | null =
     null;
@@ -154,39 +161,40 @@ export class StreamingClient {
     this.inputAudioState = inputAudio.inputAudioState;
     if (options.inputAudio.userProvidedMediaStream) {
       this.inputAudioStream = options.inputAudio.userProvidedMediaStream;
+      this.inputAudioIsCallers = true;
     }
     this.disableInputAudio = options.inputAudio.disableInputAudio === true;
     // Registered before onSignalMessage, so a stream is already INTERRUPTED when
     // the public TALK_STREAM_INTERRUPTED event fires.
     this.talkStreams = new TalkMessageStreamRegistry(this.internalEventEmitter);
     // register event handlers
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEB_SOCKET_OPEN,
       this.onSignallingClientConnected.bind(this),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.SIGNAL_MESSAGE_RECEIVED,
       this.onSignalMessage.bind(this),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_STARTED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallStartedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_COMPLETED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallCompletedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.WEBRTC_TOOL_CALL_FAILED_EVENT_RECEIVED,
       this.toolCallManager.processToolCallFailedEvent.bind(
         this.toolCallManager,
       ),
     );
-    this.internalEventEmitter.addListener(
+    this.listenUntilShutdown(
       InternalEvent.TOOL_CALL_RESULT_READY,
       this.onToolCallResultReceived.bind(this),
     );
@@ -202,6 +210,7 @@ export class StreamingClient {
       this.internalEventEmitter,
       this.apiGatewayConfig,
       this.connectionMilestones,
+      () => this.onSignallingClosedPermanently(),
     );
     // initialize engine API client
     this.engineApiRestClient = new EngineApiRestClient(
@@ -216,30 +225,63 @@ export class StreamingClient {
       options.metrics?.peerConnectionStatsReportOutputFormat ?? 'console';
   }
 
+  // The internal emitter belongs to AnamClient and outlives this session. A
+  // listener left on it would react to the next session's events: open a second
+  // peer connection, and report every message and tool call again.
+  private listenUntilShutdown<K extends InternalEvent>(
+    event: K,
+    callback: InternalEventCallbacks[K],
+  ) {
+    this.internalEventEmitter.addListener(event, callback);
+    this.removeInternalListeners.push(() =>
+      this.internalEventEmitter.removeListener(event, callback),
+    );
+  }
+
   private onInputAudioStateChange(
     oldState: InputAudioState,
     newState: InputAudioState,
   ) {
     // changed microphone mute state
     if (oldState.isMuted !== newState.isMuted) {
-      if (newState.isMuted) {
-        this.muteAllAudioTracks();
-      } else {
-        this.unmuteAllAudioTracks();
-      }
+      this.applyInputAudioMute();
     }
   }
 
-  private muteAllAudioTracks() {
+  // Disables the tracks rather than detaching them: a disabled track still
+  // sends silence. Without any audio the engine can't tell that the user stopped
+  // talking, and it ends an ElevenLabs agent session that never received any.
+  private applyInputAudioMute() {
+    const { isMuted } = this.inputAudioState;
     this.inputAudioStream?.getAudioTracks().forEach((track) => {
-      track.enabled = false;
+      if (this.inputAudioIsCallers) {
+        if (!isMuted) {
+          this.callerTracksMuted.delete(track);
+        } else if (!this.callerTracksMuted.has(track)) {
+          this.callerTracksMuted.set(track, track.enabled);
+        }
+      }
+      track.enabled = !isMuted;
     });
   }
 
-  private unmuteAllAudioTracks() {
-    this.inputAudioStream?.getAudioTracks().forEach((track) => {
-      track.enabled = true;
+  // Undoes a mute on the caller's tracks, except one that is still attached to
+  // the connection: enabling that would send the user's voice while muted.
+  private restoreCallerTracks() {
+    const senders = this.peerConnection?.getSenders() ?? [];
+    this.callerTracksMuted.forEach((enabled, track) => {
+      if (senders.some((sender) => sender.track === track)) {
+        return;
+      }
+      track.enabled = enabled;
+      this.callerTracksMuted.delete(track);
     });
+  }
+
+  private stopOwnInputAudio() {
+    if (!this.inputAudioIsCallers) {
+      this.inputAudioStream?.getTracks().forEach((track) => track.stop());
+    }
   }
 
   private startStatsCollection() {
@@ -424,12 +466,8 @@ export class StreamingClient {
     const wasMuted = this.inputAudioState.isMuted;
 
     try {
-      // Stop the current audio stream tracks
-      if (this.inputAudioStream) {
-        this.inputAudioStream.getAudioTracks().forEach((track) => {
-          track.stop();
-        });
-      }
+      // Release the current microphone, unless the caller provided it
+      this.stopOwnInputAudio();
 
       // Request new audio stream with the new device ID
       const audioConstraints = buildInputAudioConstraints(normalizedDeviceId);
@@ -445,16 +483,18 @@ export class StreamingClient {
         throw new Error('the session stopped while the device was opening');
       }
       this.inputAudioStream = inputAudioStream;
+      this.inputAudioIsCallers = false;
 
       // Update the stored device ID
       this.audioDeviceId = normalizedDeviceId;
 
       // Replace the audio track in the peer connection
       await this.setupAudioTrack('device_change');
+      this.restoreCallerTracks();
 
       // Restore the mute state
       if (wasMuted) {
-        this.muteAllAudioTracks();
+        this.applyInputAudioMute();
       }
 
       // Emit event to notify that the device has changed
@@ -1389,6 +1429,18 @@ export class StreamingClient {
     }
   }
 
+  // The signalling client gave up and has emitted CONNECTION_CLOSED, so release
+  // the microphone and the peer connection, as on the other close paths.
+  private onSignallingClosedPermanently() {
+    this.connectionClosedEmitted = true;
+    if (this.iceRestartStopped) {
+      return; // a CONNECTION_CLOSED listener already stopped the session
+    }
+    // Before shutdown, which ends the restart episode without reporting it.
+    this.sendIceRestartMetric('aborted');
+    void this.shutdown();
+  }
+
   private handleWebrtcFailure(err: any) {
     if (this.connectionClosedEmitted) {
       return;
@@ -1724,7 +1776,7 @@ export class StreamingClient {
 
     // mute the audio tracks if the user has muted the microphone
     if (this.inputAudioState.isMuted) {
-      this.muteAllAudioTracks();
+      this.applyInputAudioMute();
     }
 
     const audioTrack = this.inputAudioStream.getAudioTracks()[0];
@@ -1820,6 +1872,7 @@ export class StreamingClient {
       );
     }
     this.talkStreams.dispose();
+    this.removeInternalListeners.splice(0).forEach((remove) => remove());
 
     const peerConnection = this.peerConnection;
     if (peerConnection) {
@@ -1859,13 +1912,9 @@ export class StreamingClient {
     }
     this.successMetricFired = false;
 
-    // stop the input audio stream
+    // stop the input audio stream, unless the caller provided it
     try {
-      if (this.inputAudioStream) {
-        this.inputAudioStream.getTracks().forEach((track) => {
-          track.stop();
-        });
-      }
+      this.stopOwnInputAudio();
       this.inputAudioStream = null;
     } catch (error) {
       console.error(
@@ -1885,6 +1934,7 @@ export class StreamingClient {
         error,
       );
     }
+    this.restoreCallerTracks();
   }
 }
 
