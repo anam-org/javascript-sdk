@@ -36,15 +36,19 @@ import {
   PersonaConfig,
   StartSessionOptions,
   StartSessionResponse,
+  SwitchPersonaOptions,
+  SwitchPersonaResult,
   ToolCallHandler,
 } from './types';
 import { AgentAudioInputStream } from './types/AgentAudioInputStream';
 import { TalkMessageStream } from './types/TalkMessageStream';
+import { PersonaSwitcher } from './modules/PersonaSwitcher';
 import { ToolCallManager } from './modules/ToolCallManager';
 export default class AnamClient {
   private publicEventEmitter: PublicEventEmitter;
   private internalEventEmitter: InternalEventEmitter;
   private toolCallManager: ToolCallManager;
+  private readonly personaSwitcher: PersonaSwitcher;
 
   private readonly messageHistoryClient: MessageHistoryClient;
   private readonly reasoningHistoryClient: ReasoningHistoryClient;
@@ -110,6 +114,11 @@ export default class AnamClient {
     this.toolCallManager = new ToolCallManager(
       this.publicEventEmitter,
       this.internalEventEmitter,
+    );
+
+    this.personaSwitcher = new PersonaSwitcher(
+      this.publicEventEmitter,
+      (message) => this.streamingClient?.sendDataMessage(message) ?? false,
     );
 
     this.apiClient = new CoreApiRestClient(
@@ -718,6 +727,37 @@ export default class AnamClient {
         'Failed to send Director Note cue: data channel is not open',
       );
     }
+  }
+
+  /**
+   * Switch the avatar, voice or role of the running session, without a new
+   * session or a reconnect.
+   *
+   * Everything a session may switch to is listed when its token is made, in
+   * `personaConfig.liveSwitch`. Your organization needs live switching turned
+   * on, and the session must be on a Cara 4 avatar.
+   *
+   * A switch is all or nothing. A `role` changes the face, voice, prompt and
+   * tools together: the reply under way stops at the end of a word, and the new
+   * role says its `openingLine`, answers a caller who is still waiting, or
+   * listens. A face on its own changes at once, and a voice from the next reply.
+   *
+   * Resolves once, with what is live now, just before the new face appears.
+   * Rejects, with the call as it was, when Anam refuses the switch, a later one
+   * replaces it, the session ends, or no answer arrives in time.
+   *
+   * Anyone in the call can switch to any listed role from their browser, so
+   * don't use roles to protect tools or information.
+   */
+  public switchPersona(
+    options: SwitchPersonaOptions,
+  ): Promise<SwitchPersonaResult> {
+    if (!this._isStreaming) {
+      return Promise.reject(
+        new Error('Failed to switch persona: not currently streaming'),
+      );
+    }
+    return this.personaSwitcher.switch(options);
   }
 
   public stopStreaming(): Promise<void> {
