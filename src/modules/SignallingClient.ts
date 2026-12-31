@@ -645,9 +645,9 @@ export class SignallingClient {
   }
 
   private onTalkStreamDeliveryFailed(correlationId: string) {
-    // The stream has failed, so its earlier chunks must not fail it again later, and
-    // its queued ones must not be sent.
+    // The stream has failed, so its earlier chunks must not fail it again later.
     this.heartbeat.drop(correlationId);
+    // Nor must its queued ones be sent.
     this.sendingBuffer = this.sendingBuffer.filter(
       (message) =>
         message.actionType !== SignalMessageAction.TALK_STREAM_INPUT ||
